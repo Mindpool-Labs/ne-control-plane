@@ -16,7 +16,21 @@ yanked = "deny"
 unmaintained = "workspace"
 # Exceptions carry owner + expiry + rationale, matching the runtime's
 # convention so both trees can be audited the same way.
-ignore = []
+#
+# Linking ne-attestation means inheriting its advisory surface. Only the
+# advisories that actually reach this tree are listed — one of the runtime's
+# nine, because we depend on a single crate rather than the whole workspace.
+# The fix for anything here is upstream: bump the pinned ne-enclave rev once
+# the runtime resolves it, then delete the entry.
+ignore = [
+    # Marvin: a timing sidechannel in `rsa` private-key operations. Reachable
+    # only through ne-attestation, which uses `rsa` for RSASSA-PSS-SHA384
+    # *verification* of the AMD ARK/ASK roots — public-key operations, with the
+    # crate's `getrandom` feature off and no private RSA key anywhere in the
+    # control plane. The affected decrypt/sign path is not compiled into a
+    # reachable call.
+    { id = "RUSTSEC-2023-0071", reason = "owner=security@neuronedge.ai; expires=first-tagged-release; rationale=inherited via ne-attestation, which performs RSA verification only and holds no private RSA key; resolved by bumping the pinned ne-enclave rev once the runtime replaces or upgrades rsa" },
+]
 
 [licenses]
 version = 2

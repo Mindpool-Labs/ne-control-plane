@@ -3,10 +3,14 @@
 The BSL-1.1 control plane for [NeuronEdge Enclave](https://github.com/Mindpool-Labs/ne-enclave)
 — the commercial layer above the Apache-2.0 runtime.
 
-> **Status: incubation. Nothing is implemented yet.**
-> This repository currently contains the license and attribution layer only.
-> It is private and pre-release. No claim in this README describes shipped
-> functionality.
+> **Status: incubation. No product functionality is implemented.**
+> This repository contains the license layer, the Rust workspace, and a
+> verified seam onto the runtime's attestation verifier. It is private and
+> pre-release. No claim in this README describes shipped functionality.
+>
+> What is real: `cp-attestation` links `ne-attestation` from the Apache-2.0
+> runtime and delegates verification to it, covered by round-trip,
+> untrusted-signer, and staleness tests. Everything else is a skeleton.
 
 ## What this is
 

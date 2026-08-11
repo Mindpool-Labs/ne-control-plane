@@ -10,6 +10,13 @@ homepage.workspace = true
 publish.workspace = true
 
 [dependencies]
+ne-attestation = { workspace = true }
+
+[dev-dependencies]
+# Needed only to construct a `TrustAnchor::Software` and a signing identity in
+# tests: ne-attestation takes `&ed25519_dalek::VerifyingKey` but does not
+# re-export the type, so consumers name the crate themselves.
+ed25519-dalek = { workspace = true }
 
 [lints]
 workspace = true
