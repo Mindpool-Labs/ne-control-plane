@@ -33,6 +33,13 @@ publish = false
 # a vendored WASM artifact. Pin by rev; bump deliberately.
 ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "6e4e03910b76586e47279d1c16c73b2d0bd625cd" }
 
+# Sealed-snapshot DEK wrap/unwrap (AES-256-GCM + AAD binding to snapshot_id /
+# manifest hash / policy hash). `default-features = false` is load-bearing:
+# ne-seal's default `orchestration` feature pulls in tokio+reqwest for its
+# HTTP *client* path, which the control plane (the server) does not need —
+# only the ungated `kek` and `types` modules are consumed here.
+ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "6e4e03910b76586e47279d1c16c73b2d0bd625cd", default-features = false }
+
 # Async runtime.
 tokio = { version = "1.43", features = ["full"] }
 
@@ -60,6 +67,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 # Sealed-snapshot key handling: AES-256-GCM DEK wrap/unwrap.
 aes-gcm = "0.10"
 zeroize = { version = "1", features = ["zeroize_derive"] }
+rand = "0.8"
 
 # Audit chain verification (runner-signed events, Merkle continuity).
 ed25519-dalek = "2"

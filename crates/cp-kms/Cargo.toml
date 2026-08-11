@@ -10,6 +10,21 @@ homepage.workspace = true
 publish.workspace = true
 
 [dependencies]
+ne-seal = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Needed only to construct a `SealingPolicy.accept_provider_types` in tests;
+# ne-seal re-exports the type it stores but not the enum consumers need to
+# build one, so tests name the crate themselves (same pattern as
+# crates/cp-attestation).
+ne-attestation = { workspace = true }
+# Golden-vector parity test against the TypeScript Worker's independent
+# `policy_canonical_bytes`/`policy_hash` implementation.
+base64 = { workspace = true }
+hex = { workspace = true }
 
 [lints]
 workspace = true
