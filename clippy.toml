@@ -1,0 +1,26 @@
+# clippy configuration for the NeuronEdge Enclave control plane workspace.
+# Identifiers that appear in doc comments and are valid as-is (brand names,
+# standard acronyms). Registered here rather than backticked ad nauseam
+# because these are names, not code identifiers.
+doc-valid-idents = [
+    "NeuronEdge",
+    "Mindpool",
+    "HashiCorp",
+    "OpenShell",
+    "Firecracker",
+    "GitHub",
+    "PostgreSQL",
+    "OAuth",
+    "OIDC",
+    "SAML",
+    "SCIM",
+    "TypeScript",
+    "IPv4",
+    "IPv6",
+    "MiB",
+    "GiB",
+    "KiB",
+    "TiB",
+    "macOS",
+    "Linux",
+]

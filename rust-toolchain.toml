@@ -1,0 +1,8 @@
+[toolchain]
+# Pinned (not "stable") so the clippy gate is reproducible across local + CI,
+# and matched to the runtime's pin so a shared `ne-attestation` dependency
+# compiles identically in both trees. Bump deliberately, in step with
+# ne-enclave, after re-running clippy on the new toolchain.
+channel = "1.95.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

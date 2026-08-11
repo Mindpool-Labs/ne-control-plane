@@ -1,0 +1,64 @@
+# cargo-deny configuration (schema v2).
+#
+# Enforces the license boundary from STANDARDS §8 and PRD §9.3. Note the
+# asymmetry: this tree is BSL-1.1, but its *dependencies* must still be
+# permissive. Copyleft in a dependency would propagate obligations that
+# conflict with both the BSL terms and the eventual Apache-2.0 conversion at
+# the Change Date.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "workspace"
+# Exceptions carry owner + expiry + rationale, matching the runtime's
+# convention so both trees can be audited the same way.
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Skip first-party crates. Every crate in this workspace is BUSL-1.1 and
+# `publish = false`, and the allow-list below governs *dependencies*, not us.
+#
+# Deliberately not solved by adding "BUSL-1.1" to `allow`: that would also
+# permit a third-party BSL dependency, which we never want. A BSL dep would
+# carry its own Change Date and its own use grant, and would not convert to
+# Apache-2.0 when ours does.
+private = { ignore = true }
+# Allow-list based: copyleft licenses (GPL, AGPL, LGPL, EUPL, SSPL) are
+# rejected by omission. This is the CI half of the "no AGPL code may be
+# imported into any NeuronEdge Enclave codebase" rule.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "0BSD",
+    "Unlicense",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+# The Apache-2.0 runtime, consumed by rev. This is the only permitted git
+# source, and the dependency direction it represents (Apache → BSL) is the
+# only one allowed. The reverse would be a license violation.
+allow-git = [
+    "https://github.com/Mindpool-Labs/ne-enclave.git",
+]

@@ -1,0 +1,63 @@
+# CI for the NeuronEdge Enclave control plane.
+#
+# Mirrors the runtime's gates (fmt, clippy -D warnings, test, cargo-deny) so
+# both trees are held to the same bar. The toolchain is passed explicitly to
+# match rust-toolchain.toml — `@stable` without a `toolchain:` input installs
+# components against the wrong toolchain and the pin then wins at build time.
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  license-check:
+    name: license check (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      # Reads Cargo.lock metadata only — no compilation, so the pinned
+      # toolchain is moot for this job. Enforces the STANDARDS §8 boundary:
+      # no copyleft dependency may enter this tree.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: cargo test --workspace
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test --workspace --all-targets
