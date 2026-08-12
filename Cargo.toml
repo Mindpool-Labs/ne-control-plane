@@ -43,6 +43,12 @@ ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "6e4e
 # Async runtime.
 tokio = { version = "1.43", features = ["full"] }
 
+# `dyn`-compatible async traits. Every KMS backend past the software one is a
+# network call (AWS KMS, Vault, Azure Key Vault, GCP KMS), and `cp-api` holds
+# the chosen backend as `Arc<dyn KmsBackend>`, so the trait has to be both
+# async and object-safe. Native `async fn` in traits is not `dyn`-compatible.
+async-trait = "0.1"
+
 # HTTP server.
 axum = "0.8"
 tower = "0.5"

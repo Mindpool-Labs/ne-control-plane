@@ -11,11 +11,13 @@ publish.workspace = true
 
 [dependencies]
 ne-seal = { workspace = true }
-rand = { workspace = true }
+async-trait = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+# The trait is async; its tests need an executor.
+tokio = { workspace = true }
 # Needed only to construct a `SealingPolicy.accept_provider_types` in tests;
 # ne-seal re-exports the type it stores but not the enum consumers need to
 # build one, so tests name the crate themselves (same pattern as

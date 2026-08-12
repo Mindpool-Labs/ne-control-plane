@@ -11,6 +11,16 @@ publish.workspace = true
 
 [dependencies]
 ne-attestation = { workspace = true }
+# For `ne_seal::gate`, the sealing-policy form of the attestation gate. Linked
+# rather than reimplemented for the same reason as `ne-attestation`: a second
+# implementation of the policy-to-`VerifyParams` mapping would be a security
+# defect the moment it diverged. `default-features = false` keeps tokio and
+# reqwest out — the `gate` module is ungated.
+ne-seal = { workspace = true }
+thiserror = { workspace = true }
+# `validate_policy_anchor` rebuilds a `VerifyingKey` from the policy's pinned
+# signer bytes, mirroring what the gate does at release time.
+ed25519-dalek = { workspace = true }
 
 [dev-dependencies]
 # Needed only to construct a `TrustAnchor::Software` and a signing identity in

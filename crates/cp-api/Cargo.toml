@@ -10,6 +10,32 @@ homepage.workspace = true
 publish.workspace = true
 
 [dependencies]
+cp-attestation = { path = "../cp-attestation" }
+cp-kms = { path = "../cp-kms" }
+
+axum = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+async-trait = { workspace = true }
+# Constant-time bearer-token comparison. A byte-by-byte `==` on a secret leaks
+# the matching prefix length through timing.
+subtle = "2.6"
+
+[dev-dependencies]
+# Evidence for the gate tests has to be minted by a real provider, so the tests
+# name the runtime crates directly. Production code reaches them only through
+# cp-attestation and cp-kms.
+ne-attestation = { workspace = true }
+ed25519-dalek = { workspace = true }
+tower = { workspace = true }
+http-body-util = "0.1"
 
 [lints]
 workspace = true
