@@ -1,6 +1,6 @@
 [package]
 name = "cp-api"
-description = "Control plane API surface — REST and gRPC, and the operator-facing backend (ARCH §18.1)."
+description = "Control plane API surface for attestation-gated sealed-key release."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

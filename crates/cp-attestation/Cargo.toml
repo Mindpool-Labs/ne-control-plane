@@ -1,6 +1,6 @@
 [package]
 name = "cp-attestation"
-description = "Attestation policy engine — evaluates runner evidence against operator-defined policy (ARCH §18.6)."
+description = "Attestation policy engine for operator-defined evidence policy."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

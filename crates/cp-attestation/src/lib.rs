@@ -1,7 +1,7 @@
 //! Attestation policy engine for the NeuronEdge Enclave control plane.
 //!
 //! This crate owns the *authoritative* evaluation of attestation evidence
-//! against operator-defined policy (ARCH §18.6). The runtime performs a
+//! against operator-defined policy. The runtime performs a
 //! fail-fast local check for latency and UX; this crate is the security
 //! boundary, and a disagreement between the two is resolved in favour of this
 //! one.
@@ -369,7 +369,7 @@ mod tests {
     }
 
     /// Stale evidence fails the freshness bound. The control plane owns this
-    /// parameter (ARCH §18.6 `freshness_max_seconds`), so it is worth pinning
+    /// freshness parameter, so it is worth pinning
     /// that the runtime enforces what we pass.
     #[test]
     fn stale_evidence_is_rejected() {

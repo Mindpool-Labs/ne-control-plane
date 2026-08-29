@@ -1,10 +1,7 @@
 //! Control plane API surface.
 //!
-//! Hosts the REST and gRPC endpoints that runners, SDK clients, and the
-//! operator dashboard talk to (ARCH §18.1). The two load-bearing paths are the
-//! runner job poll (ARCH §18.2 — pull-based, so runners can sit behind NAT)
-//! and the sealed-snapshot key release, which delegates its decision to
-//! `cp-attestation` and its key handling to `cp-kms`.
+//! Hosts the HTTP endpoints for sealed-snapshot key release. The release path
+//! delegates its decision to `cp-attestation` and its key handling to `cp-kms`.
 //!
 //! Only the sealed-snapshot key release is implemented so far. The runner job
 //! poll, the operator endpoints, and the gRPC surface are not started.
@@ -38,7 +35,7 @@
 //! | `AWS SigV4` never run against live KMS | no AWS backend is claimed here |
 //!
 //! The last one is worth stating plainly: this crate ships one KMS backend,
-//! the in-process software backend, which PRD §17 marks evaluation-only. No
+//! the in-process software backend, which is evaluation-only. No
 //! cloud KMS path is implemented, so none is claimed to work.
 
 pub mod auth;

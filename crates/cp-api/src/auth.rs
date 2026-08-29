@@ -5,9 +5,8 @@
 //! failure, so a credential problem has to be its own outcome rather than a
 //! generic denial.
 //!
-//! This is deliberately the weakest of the three transports PRD §9 lists.
-//! mTLS is the production target; a bearer token is what the current client
-//! speaks.
+//! Bearer-token authentication is transitional. mTLS is the production target;
+//! a bearer token is what the current runtime client speaks.
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;

@@ -25,14 +25,22 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  public-boundary:
+    name: public information boundary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Reject private strategy references
+        run: sh scripts/check-public-boundary.sh
+
   license-check:
     name: license check (cargo-deny)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       # Reads Cargo.lock metadata only — no compilation, so the pinned
-      # toolchain is moot for this job. Enforces the STANDARDS §8 boundary:
-      # no copyleft dependency may enter this tree.
+      # toolchain is moot for this job. No disallowed copyleft dependency may
+      # enter this tree.
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   lint:

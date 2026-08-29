@@ -1,21 +1,20 @@
 //! Key management for the NeuronEdge Enclave control plane.
 //!
 //! Wraps data-encryption keys for sealed snapshots at seal time, and unwraps
-//! them only on an attestation policy match (ARCH §18.7). Key-encryption keys
+//! them only on an attestation policy match. Key-encryption keys
 //! never leave the backing KMS.
 //!
-//! Backends are pluggable. The intended set, in the order PRD §17 resolves
-//! them: an internal software backend for evaluation, AWS KMS, HashiCorp
-//! Vault, Azure Key Vault, GCP KMS, and PKCS#11 HSM in Phase 3.
+//! Backends are pluggable. Only the internal software backend for evaluation is
+//! implemented. Production KMS and HSM backends are not implemented.
 //!
 //! A prior TypeScript implementation of this contract (`SoftwareKmsBackend`
-//! and `AwsKmsBackend`, wedge 7.9) established the wire format and the
+//! and `AwsKmsBackend`) established the wire format and the
 //! anti-replay design. It is a specification reference, not a dependency; note
 //! that its AWS path was mock-tested only and never exercised against a live
 //! KMS account.
 //!
 //! Only the pluggable key-operation abstraction and the software backend are
-//! implemented so far (ARCH §18.7 scope: wrap/unwrap only). HTTP, routing,
+//! implemented so far. HTTP, routing,
 //! auth, and the nonce/anti-replay cache are `cp-api`'s job.
 //!
 //! Cryptography is **not** reimplemented here. The audited `ne-seal` crate
@@ -288,7 +287,7 @@ pub trait KmsBackend: Send + Sync + std::fmt::Debug {
 /// from an Ed25519 signing key is the runtime's software-fallback path
 /// (`ne_seal::kek::derive_kek`), not the control plane's.
 ///
-/// Evaluation-only per PRD §17 — production backends (AWS KMS, HashiCorp
+/// Evaluation-only — production backends (AWS KMS, HashiCorp
 /// Vault, Azure Key Vault, GCP KMS, PKCS#11 HSM) hold the KEK outside this
 /// process and are added as further [`KmsBackend`] implementations.
 pub struct SoftwareKmsBackend {

@@ -1,6 +1,6 @@
 [package]
 name = "cp-kms"
-description = "Key management with pluggable backends — sealed-snapshot DEK wrap and attestation-gated release (ARCH §18.7)."
+description = "Key management for sealed-snapshot DEK wrap and attestation-gated release."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

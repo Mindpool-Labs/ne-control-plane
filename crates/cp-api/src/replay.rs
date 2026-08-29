@@ -100,7 +100,7 @@ struct Records {
 /// Correct for a single-replica deployment and for tests. It is **not**
 /// correct across replicas: two control-plane processes hold independent maps,
 /// so the same evidence can be spent once against each. The Postgres-backed
-/// store that ARCH §18.7 calls for is what makes this safe horizontally, and
+/// persistent atomic store is what makes this safe horizontally, and
 /// it is not written yet. Do not put this behind a load balancer.
 #[derive(Debug)]
 pub struct InMemoryNonceStore {

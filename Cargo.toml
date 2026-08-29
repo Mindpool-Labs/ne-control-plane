@@ -1,13 +1,11 @@
 # NeuronEdge Enclave control plane — Cargo workspace.
 #
-# BSL-1.1 with a four-year Apache-2.0 conversion (PRD §9.2, STANDARDS §8). The
-# Apache-2.0 runtime lives in a separate repository. Dependencies flow
+# Business Source License 1.1 with an Apache-2.0 change license. The Apache-2.0
+# runtime lives in a separate repository. Dependencies flow
 # Apache → BSL only; nothing here may be imported by the runtime.
 #
-# Crate inventory follows ARCH §18.1. Crates are added to `members` as they are
-# built rather than pre-created empty: cp-runner-svc, cp-audit, cp-policy,
-# cp-evidence, and cp-cli are specified but not yet started. cp-ui is a web
-# frontend and is not a Cargo member.
+# Crates are added to `members` only when implementation starts; the workspace
+# does not pre-create empty service crates.
 
 [workspace]
 resolver = "3"
@@ -58,8 +56,7 @@ tower-http = { version = "0.6", features = ["trace", "limit"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Errors. thiserror for library crates; anyhow only at binary entry points
-# (STANDARDS §2.1).
+# Errors. thiserror for library crates; anyhow only at binary entry points.
 thiserror = "1"
 anyhow = "1"
 
@@ -102,7 +99,7 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
-# STANDARDS §2.1 — no unwrap/expect outside tests and startup.
+# No unwrap/expect outside tests and startup.
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
