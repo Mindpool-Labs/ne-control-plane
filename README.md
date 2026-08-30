@@ -1,33 +1,23 @@
 # NeuronEdge Enclave Control Plane
 
-The BSL-1.1 control plane for [NeuronEdge Enclave](https://github.com/Mindpool-Labs/ne-enclave)
-— the commercial layer above the Apache-2.0 runtime.
+This private BSL-1.1 repository contains the pre-GA control plane for
+attestation-gated sealed-key release. It is not a GA product or a public
+distribution.
 
-> **Status: incubation.** The attestation-gated sealed-key-release vertical
-> slice is implemented and synthetic-tested. This repository is private and
-> pre-release. No claim in this README describes a released product.
->
-> What is real: `cp-attestation` delegates evidence verification to the
-> Apache-2.0 runtime; `cp-kms` provides an in-process software key backend;
-> and `cp-api` exposes authenticated wrap and attestation-gated release
-> endpoints with replay protection. Tests cover the full synthetic round trip,
-> denial cases, binding failures, authentication, and replay. Fleet control,
-> persistent replay storage, production KMS backends, mTLS, gRPC, the operator
-> API, and the dashboard are not implemented.
+## Implemented slice
 
-## What this is
+The current key-release service has these production-shaped controls:
 
-The runtime is customer-owned execution: Firecracker microVMs, attestation,
-sealed snapshots, the privacy router. It runs on the customer's hosts and is
-free forever under Apache-2.0.
+- Native runner mTLS. The API accepts a runner only when its client
+  certificate chains to the configured runner CA.
+- PostgreSQL replay protection. An attestation nonce is claimed atomically and
+  remains spent until its expiry.
+- An OpenBao-verified Transit backend. The service uses Transit to wrap and
+  unwrap data-encryption keys with the authenticated snapshot binding.
 
-The control plane is what makes a fleet of those hosts operable and auditable:
-runner registry and job dispatch, audit aggregation, policy authoring,
-attestation policy evaluation, key management for sealed snapshots, RBAC/SSO,
-compliance evidence export, and the web dashboard.
-
-The current implemented scope is limited to the sealed-key-release path named
-above. The wider fleet and operator surface remains future work.
+The service has no fleet control, audit aggregation, policy authoring, evidence
+export, operator authentication or UI, or high availability. These functions
+are explicitly absent from this pre-GA slice.
 
 ## Licensing
 
@@ -54,32 +44,68 @@ SPDX identifier for Business Source License 1.1.
 **License boundary.** Dependencies flow Apache → BSL only, never the reverse.
 See `NOTICE`.
 
-## Deployment model
+## Run the service
 
-Self-hosted first. The control plane is designed to be deployed by the
-customer, in their own VPC or air-gapped environment, as a portable artifact.
-A hosted offering runs the same artifact on Mindpool-operated infrastructure.
+Use `migrate` before `serve`. The migration command applies the embedded
+PostgreSQL migrations and verifies the schema. The serving command never runs
+migrations; it refuses to start when the schema is not current.
 
+The service reads secret material from files. A deployment can mount files at
+these paths:
+
+| Purpose | Example path |
+| --- | --- |
+| PostgreSQL URL | `/run/secrets/database-url` |
+| Transit token | `/run/secrets/transit-token` |
+| API server certificate | `/run/secrets/server-cert.pem` |
+| API server private key | `/run/secrets/server-key.pem` |
+| Runner CA bundle | `/run/secrets/runner-ca.pem` |
+
+Run migrations with the database URL file:
+
+```sh
+cp-server migrate --database-url-file /run/secrets/database-url
 ```
-        ┌──────────────────────────────────┐
-        │  ne-control-plane  (BSL-1.1)     │
-        │  one codebase, one artifact      │
-        └───────────┬──────────────────────┘
-                    │
-        ┌───────────┴────────────┐
-        ▼                        ▼
-  customer VPC / air-gap    Mindpool-hosted
-  (primary motion)          (additive channel)
+
+Start the mTLS API and the separate probe listener with the same mounted files:
+
+```sh
+cp-server serve \
+  --database-url-file /run/secrets/database-url \
+  --transit-token-file /run/secrets/transit-token \
+  --transit-url https://openbao.example.internal \
+  --transit-mount transit \
+  --transit-key ne-snapshot-kek \
+  --tls-cert-file /run/secrets/server-cert.pem \
+  --tls-key-file /run/secrets/server-key.pem \
+  --runner-ca-file /run/secrets/runner-ca.pem
 ```
 
-This constraint is load-bearing: BSL only does work if customers receive and
-run the code. It also rules out platform-locked primitives that cannot be
-shipped to a customer.
+The mTLS API listener defaults to `0.0.0.0:8443`. The plaintext probe listener
+is separate and defaults to `127.0.0.1:8081`. `GET /healthz` checks only that
+the process is alive. `GET /readyz` reports the cached aggregate PostgreSQL and
+Transit readiness state; a probe request does not call either dependency.
 
-## Release status
+Use a least-privilege Transit token policy. It needs only `update` permission
+on `transit/encrypt/ne-snapshot-kek` and `transit/decrypt/ne-snapshot-kek`. Do
+not grant key administration, listing, or broad Transit access.
 
-No public distribution is available yet. A release requires a separate
-security, license, dependency-attribution, and information-boundary review.
+## Image and checks
+
+The production image contains `cp-server`, CA certificates, and its required
+runtime libraries. It runs as numeric user `65532:65532`. It contains no
+OpenBao, Vault, PostgreSQL, source tree, service configuration, or secret
+files.
+
+Run the live local proof with:
+
+```sh
+sh scripts/test-integration.sh
+```
+
+The script creates short-lived PostgreSQL and OpenBao credentials, masks them
+in GitHub Actions, and removes its scoped containers and temporary files when
+it exits.
 
 ## Related repositories
 

@@ -1,9 +1,4 @@
-# CI for the NeuronEdge Enclave control plane.
-#
-# Mirrors the runtime's gates (fmt, clippy -D warnings, test, cargo-deny) so
-# both trees are held to the same bar. The toolchain is passed explicitly to
-# match rust-toolchain.toml — `@stable` without a `toolchain:` input installs
-# components against the wrong toolchain and the pin then wins at build time.
+# CI gates for the NeuronEdge Enclave control plane.
 name: CI
 
 on:
@@ -58,11 +53,11 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
     name: cargo test --workspace
-    needs: [public-boundary]
+    needs: [public-boundary, lint]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -70,5 +65,86 @@ jobs:
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        run: cargo test --workspace --all-targets
+      - name: Run full workspace tests with PostgreSQL
+        run: |
+          set -eu
+          postgres_password=$(openssl rand -hex 32)
+          postgres_name="cp-postgres-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf '::add-mask::%s\n' "$postgres_password"
+          cleanup() {
+            docker rm --force "$postgres_name" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT HUP INT TERM
+          docker run --detach --rm --name "$postgres_name" \
+            -e POSTGRES_DB=cp_integration \
+            -e POSTGRES_USER=cp_integration \
+            -e POSTGRES_PASSWORD="$postgres_password" \
+            -p 127.0.0.1::5432 \
+            postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 >/dev/null
+          for attempt in $(seq 1 30); do
+            if docker exec "$postgres_name" pg_isready -U cp_integration -d cp_integration >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$postgres_name" pg_isready -U cp_integration -d cp_integration >/dev/null
+          postgres_address=$(docker port "$postgres_name" 5432)
+          case "$postgres_address" in
+            127.0.0.1:*) ;;
+            *) exit 1 ;;
+          esac
+          TEST_DATABASE_URL="postgresql://cp_integration:${postgres_password}@${postgres_address}/cp_integration?sslmode=disable"
+          printf '::add-mask::%s\n' "$TEST_DATABASE_URL"
+          TEST_DATABASE_URL="$TEST_DATABASE_URL" cargo test --workspace --all-targets --all-features
+
+  integration:
+    name: live PostgreSQL + OpenBao integration
+    needs: [public-boundary, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live integration proof
+        run: sh scripts/test-integration.sh
+
+  image:
+    name: OCI image and content checks
+    needs: [public-boundary, license-check, lint, test, integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build production image
+        run: docker build --tag ne-control-plane:test .
+      - name: Verify image configuration
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' ne-control-plane:test)" = "65532:65532"
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' ne-control-plane:test)" = '["/usr/local/bin/cp-server"]'
+      - name: Verify image content
+        run: |
+          docker run --rm --entrypoint /bin/sh ne-control-plane:test -c '
+            test -x /usr/local/bin/cp-server
+            test ! -e /usr/bin/bao
+            test ! -e /usr/bin/vault
+            test ! -e /usr/bin/postgres
+            test ! -e /app
+            test ! -e /build
+            test ! -e /config
+            test ! -e /run/secrets
+            test ! -e /src
+            test ! -e /workspace
+          '
+
+  secret-scan:
+    name: full-history secret scan
+    needs: [public-boundary]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
