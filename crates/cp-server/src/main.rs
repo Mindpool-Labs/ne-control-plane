@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use cp_postgres::PostgresNonceStore;
-use cp_server::{Cli, Command};
+use cp_server::{Cli, Command, serve};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -12,7 +12,7 @@ async fn main() -> Result<()> {
 
     match cli.command_name() {
         CommandName::Migrate => migrate(cli).await,
-        CommandName::Serve => serve(cli).await,
+        CommandName::Serve => serve(cli.into_serve_config()?).await,
     }
 }
 
@@ -39,14 +39,6 @@ async fn migrate(cli: Cli) -> Result<()> {
     let database_url = config.database_url()?;
     let store = PostgresNonceStore::connect(&database_url).await?;
     store.migrate().await?;
-    store.schema_is_current().await?;
-    Ok(())
-}
-
-async fn serve(cli: Cli) -> Result<()> {
-    let config = cli.into_serve_config()?;
-    let database_url = config.database_url()?;
-    let store = PostgresNonceStore::connect(&database_url).await?;
     store.schema_is_current().await?;
     Ok(())
 }

@@ -23,6 +23,14 @@ anyhow = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+sha2 = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
 
 [lints]
 workspace = true
@@ -30,3 +38,5 @@ workspace = true
 [dev-dependencies]
 tower = { workspace = true }
 http-body-util = "0.1"
+rcgen = { workspace = true }
+tempfile = { workspace = true }
