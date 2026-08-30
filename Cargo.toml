@@ -14,6 +14,7 @@ members = [
   "crates/cp-attestation",
   "crates/cp-kms",
   "crates/cp-postgres",
+  "crates/cp-server",
 ]
 
 [workspace.package]
