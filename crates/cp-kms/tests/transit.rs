@@ -3,6 +3,7 @@
 
 use std::{
     collections::VecDeque,
+    convert::Infallible,
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -11,6 +12,7 @@ use std::{
 
 use axum::{
     Router,
+    body::{Body, Bytes},
     extract::{Json, State},
     http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -34,6 +36,7 @@ struct ResponseSpec {
     body: String,
     delay: Duration,
     echo_encrypt_plaintext: bool,
+    chunks: Option<Vec<Vec<u8>>>,
 }
 
 impl ResponseSpec {
@@ -43,6 +46,7 @@ impl ResponseSpec {
             body: body.to_string(),
             delay: Duration::ZERO,
             echo_encrypt_plaintext: false,
+            chunks: None,
         }
     }
 
@@ -52,6 +56,17 @@ impl ResponseSpec {
             body: String::new(),
             delay: Duration::ZERO,
             echo_encrypt_plaintext: true,
+            chunks: None,
+        }
+    }
+
+    fn chunked(status: StatusCode, chunks: Vec<Vec<u8>>) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            delay: Duration::ZERO,
+            echo_encrypt_plaintext: false,
+            chunks: Some(chunks),
         }
     }
 }
@@ -179,6 +194,18 @@ async fn respond(
     if !response.delay.is_zero() {
         tokio::time::sleep(response.delay).await;
     }
+    if let Some(chunks) = response.chunks {
+        let stream = futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<Bytes, Infallible>(Bytes::from(chunk))),
+        );
+        return Response::builder()
+            .status(response.status)
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+    }
     let body = if response.echo_encrypt_plaintext {
         let plaintext = fixture
             .state
@@ -236,11 +263,7 @@ fn token_file(temp: &TempDir, token: &str) -> PathBuf {
 }
 
 fn backend(config: TransitConfig) -> TransitKmsBackend {
-    let client = reqwest::Client::builder()
-        .timeout(config.request_timeout)
-        .build()
-        .unwrap();
-    TransitKmsBackend::new_with_client(config, client).unwrap()
+    TransitKmsBackend::new(config).unwrap()
 }
 
 fn encrypted(ciphertext: &str) -> ResponseSpec {
@@ -452,6 +475,7 @@ async fn malformed_or_non_32_byte_or_timed_out_decrypt_is_unavailable() {
             body: "not-json".to_owned(),
             delay: Duration::ZERO,
             echo_encrypt_plaintext: false,
+            chunks: None,
         },
         decrypted(&[7; 31]),
     ] {
@@ -469,6 +493,7 @@ async fn malformed_or_non_32_byte_or_timed_out_decrypt_is_unavailable() {
             body: json!({"data": {"plaintext": base64::engine::general_purpose::STANDARD.encode([7; 32])}}).to_string(),
             delay: Duration::from_millis(100),
             echo_encrypt_plaintext: false,
+            chunks: None,
         }],
     )
     .await;
@@ -508,6 +533,58 @@ async fn readiness_round_trips_a_32_byte_canary_with_its_own_domain() {
             .len(),
         32
     );
+}
+
+/// Catches buffering a valid but oversized chunked KMS success response before
+/// enforcing the fixed response-body limit.
+#[tokio::test]
+async fn oversized_chunked_success_responses_are_unavailable() {
+    let temp = TempDir::new().unwrap();
+    let token = token_file(&temp, TOKEN);
+    let policy = policy();
+    let context = binding(&policy);
+    let padding = vec![b'x'; 64 * 1024];
+    let server = transit_server(
+        vec![ResponseSpec::chunked(
+            StatusCode::OK,
+            vec![
+                b"{\"data\":{\"ciphertext\":\"transit:v1:opaque\"},\"padding\":\"".to_vec(),
+                padding,
+                b"\"}".to_vec(),
+            ],
+        )],
+        Vec::new(),
+    )
+    .await;
+    let result = backend(config(server.endpoint.clone(), token.clone()))
+        .wrap(&Zeroizing::new([1; 32]), &context)
+        .await;
+
+    assert!(matches!(result, Err(KmsError::Unavailable(_))));
+
+    let plaintext = base64::engine::general_purpose::STANDARD.encode([1; 32]);
+    let server = transit_server(
+        Vec::new(),
+        vec![ResponseSpec::chunked(
+            StatusCode::OK,
+            vec![
+                format!("{{\"data\":{{\"plaintext\":\"{plaintext}\"}},\"padding\":\"").into_bytes(),
+                vec![b'x'; 64 * 1024],
+                b"\"}".to_vec(),
+            ],
+        )],
+    )
+    .await;
+    let result = backend(config(server.endpoint.clone(), token))
+        .unwrap(
+            &WrappedDek::OpaqueKms {
+                ciphertext: b"transit:v1:opaque".to_vec(),
+            },
+            &context,
+        )
+        .await;
+
+    assert!(matches!(result, Err(KmsError::Unavailable(_))));
 }
 
 /// Catches secret, endpoint, mount, or key names escaping through Debug.

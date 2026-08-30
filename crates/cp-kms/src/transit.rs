@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::{BindingContext, KmsBackend, KmsError, WrappedDek};
 
 const READINESS_DOMAIN: &[u8] = b"ne-control-plane-transit-readiness-v1";
+const MAX_SUCCESS_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Connection and credential settings for a Transit-compatible KMS endpoint.
 #[derive(Clone)]
@@ -95,17 +96,8 @@ impl TransitKmsBackend {
         Ok(Self { config, client })
     }
 
-    /// Construct a backend with a caller-provided client.
-    ///
-    /// This is for callers that already manage a `reqwest` client, such as a
-    /// local HTTP integration test. The injected client is used as supplied;
-    /// callers needing an additional root certificate should use [`Self::new`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KmsError::Backend`] when the endpoint or key identifiers are
-    /// unsafe or malformed.
-    pub fn new_with_client(config: TransitConfig, client: Client) -> Result<Self, KmsError> {
+    #[cfg(test)]
+    fn new_with_client(config: TransitConfig, client: Client) -> Result<Self, KmsError> {
         Self::validate_config(&config)?;
         Ok(Self { config, client })
     }
@@ -177,7 +169,8 @@ impl TransitKmsBackend {
                 "transit encrypt request failed".to_owned(),
             ));
         }
-        let body: EncryptResponse = response.json().await.map_err(|_| {
+        let response_body = Self::read_success_response(response).await?;
+        let body: EncryptResponse = serde_json::from_slice(&response_body).map_err(|_| {
             KmsError::Unavailable("transit encrypt response was invalid".to_owned())
         })?;
         Ok(Zeroizing::new(body.data.ciphertext))
@@ -209,7 +202,8 @@ impl TransitKmsBackend {
                 ))
             };
         }
-        let body: DecryptResponse = response.json().await.map_err(|_| {
+        let response_body = Self::read_success_response(response).await?;
+        let body: DecryptResponse = serde_json::from_slice(&response_body).map_err(|_| {
             KmsError::Unavailable("transit decrypt response was invalid".to_owned())
         })?;
         let encoded_plaintext = Zeroizing::new(body.data.plaintext);
@@ -242,6 +236,23 @@ impl TransitKmsBackend {
             .map_err(|_| KmsError::Unavailable("transit request failed".to_owned()))
     }
 
+    async fn read_success_response(mut response: reqwest::Response) -> Result<Vec<u8>, KmsError> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| KmsError::Unavailable("transit response was unavailable".to_owned()))?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_SUCCESS_RESPONSE_BYTES {
+                return Err(KmsError::Unavailable(
+                    "transit response exceeded the size limit".to_owned(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
     fn operation_url(&self, operation: &str) -> Result<Url, KmsError> {
         self.config
             .endpoint
@@ -265,8 +276,10 @@ impl TransitKmsBackend {
         }
         let mut authorization = Zeroizing::new(b"Bearer ".to_vec());
         authorization.extend_from_slice(token);
-        HeaderValue::from_bytes(&authorization)
-            .map_err(|_| KmsError::Unavailable("transit token was unavailable".to_owned()))
+        let mut header = HeaderValue::from_bytes(&authorization)
+            .map_err(|_| KmsError::Unavailable("transit token was unavailable".to_owned()))?;
+        header.set_sensitive(true);
+        Ok(header)
     }
 }
 
@@ -342,4 +355,37 @@ struct DecryptResponse {
 #[derive(Deserialize)]
 struct DecryptData {
     plaintext: String,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use std::time::Duration;
+
+    use super::{TransitConfig, TransitKmsBackend};
+
+    /// Catches returning a bearer credential that request diagnostics may
+    /// expose because its sensitive bit was not set.
+    #[test]
+    fn bearer_token_header_is_sensitive() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let token_file = directory.path().join("token");
+        std::fs::write(&token_file, "unit-test-token\n").unwrap();
+        let backend = TransitKmsBackend::new_with_client(
+            TransitConfig {
+                endpoint: "https://kms.example.test".parse().unwrap(),
+                mount: "transit".to_owned(),
+                key_name: "snapshot-kek".to_owned(),
+                token_file,
+                ca_cert_file: None,
+                request_timeout: Duration::from_secs(1),
+                allow_loopback_http: false,
+            },
+            reqwest::Client::new(),
+        )
+        .unwrap();
+
+        assert!(backend.load_token().unwrap().is_sensitive());
+    }
 }

@@ -27,6 +27,7 @@ rustls-pemfile = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 tempfile = { workspace = true }
+futures-util = "0.3"
 # Needed only to construct a `SealingPolicy.accept_provider_types` in tests;
 # ne-seal re-exports the type it stores but not the enum consumers need to
 # build one, so tests name the crate themselves (same pattern as
