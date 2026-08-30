@@ -204,6 +204,8 @@ async fn valid_client_reaches_handler() -> Result<()> {
                     let _ = shutdown_rx.await;
                 },
                 Duration::from_secs(1),
+                1024,
+                Duration::from_secs(15),
             )
             .await
         }
@@ -222,6 +224,16 @@ async fn valid_client_reaches_handler() -> Result<()> {
 
     shutdown_tx.send(()).unwrap();
     server.await??;
+    Ok(())
+}
+
+#[test]
+fn api_tls_advertises_only_http1() -> Result<()> {
+    let certificates = TestCertificates::new()?;
+    assert_eq!(
+        certificates.server_tls()?.alpn_protocols,
+        vec![b"http/1.1".to_vec()]
+    );
     Ok(())
 }
 
@@ -254,6 +266,8 @@ async fn missing_wrong_ca_expired_and_plaintext_clients_never_reach_handler() ->
                     let _ = shutdown_rx.await;
                 },
                 Duration::from_secs(1),
+                1024,
+                Duration::from_secs(15),
             )
             .await
         }
@@ -337,6 +351,8 @@ async fn shutdown_drains_an_in_flight_request() -> Result<()> {
                     let _ = shutdown_rx.await;
                 },
                 Duration::from_secs(1),
+                1024,
+                Duration::from_secs(15),
             )
             .await
         }
@@ -394,6 +410,8 @@ async fn retained_connection_cannot_start_a_new_request_after_shutdown() -> Resu
                     let _ = shutdown_rx.await;
                 },
                 Duration::from_secs(1),
+                1024,
+                Duration::from_secs(15),
             )
             .await
         }
@@ -431,6 +449,130 @@ async fn retained_connection_cannot_start_a_new_request_after_shutdown() -> Resu
     .expect("closed connection must not wait for a second response")?;
     assert!(second_response.is_empty());
     assert_eq!(entries.load(Ordering::SeqCst), 1);
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_pre_tls_connection_holds_the_only_connection_permit() -> Result<()> {
+    let certificates = TestCertificates::new()?;
+    let entries = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/",
+        get({
+            let entries = Arc::clone(&entries);
+            move || {
+                let entries = Arc::clone(&entries);
+                async move {
+                    entries.fetch_add(1, Ordering::SeqCst);
+                    "entered"
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn({
+        let tls = certificates.server_tls()?;
+        async move {
+            serve_mtls(
+                listener,
+                tls,
+                app,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Duration::from_secs(1),
+                1,
+                Duration::from_secs(1),
+            )
+            .await
+        }
+    });
+
+    let stalled = TcpStream::connect(address).await?;
+    let client_tls = certificates.client_config(&certificates.valid_client);
+    let mut second = tokio::spawn(async move {
+        let stream = tls_connect(address, client_tls).await?;
+        get_response(stream).await
+    });
+    assert!(
+        timeout(Duration::from_millis(100), &mut second)
+            .await
+            .is_err(),
+        "the second connection must remain outside TLS while the only permit is held"
+    );
+    assert_eq!(entries.load(Ordering::SeqCst), 0);
+
+    drop(stalled);
+    let response = timeout(Duration::from_secs(1), &mut second)
+        .await
+        .expect("the second connection must proceed after the stalled connection closes")??;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+
+    shutdown_tx.send(()).unwrap();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_authenticated_http1_headers_close_before_reaching_the_handler() -> Result<()> {
+    let certificates = TestCertificates::new()?;
+    let entries = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/",
+        get({
+            let entries = Arc::clone(&entries);
+            move || {
+                let entries = Arc::clone(&entries);
+                async move {
+                    entries.fetch_add(1, Ordering::SeqCst);
+                    "entered"
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn({
+        let tls = certificates.server_tls()?;
+        async move {
+            serve_mtls(
+                listener,
+                tls,
+                app,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Duration::from_secs(1),
+                1,
+                Duration::from_millis(50),
+            )
+            .await
+        }
+    });
+
+    let mut stream = tls_connect(
+        address,
+        certificates.client_config(&certificates.valid_client),
+    )
+    .await?;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+        .await?;
+    let mut response = Vec::new();
+    let close_result = timeout(Duration::from_secs(1), stream.read_to_end(&mut response))
+        .await
+        .expect("incomplete headers must be closed by the configured deadline");
+    if let Err(error) = close_result {
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+    assert_eq!(entries.load(Ordering::SeqCst), 0);
+
+    shutdown_tx.send(()).unwrap();
     server.await??;
     Ok(())
 }
@@ -483,6 +625,8 @@ async fn probe_listener_is_separate_from_mtls_api_listener() -> Result<()> {
                     let _ = api_shutdown_rx.await;
                 },
                 Duration::from_secs(1),
+                1024,
+                Duration::from_secs(15),
             )
             .await
         }

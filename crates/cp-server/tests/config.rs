@@ -36,6 +36,31 @@ fn full_test_cli() -> Cli {
     .unwrap()
 }
 
+fn full_test_cli_with(additional_arguments: &[&str]) -> Cli {
+    let mut arguments = vec![
+        "cp-server",
+        "serve",
+        "--database-url-file",
+        "/db",
+        "--transit-token-file",
+        "/transit-token",
+        "--transit-url",
+        "https://transit.example.test",
+        "--transit-mount",
+        "transit",
+        "--transit-key",
+        "control-plane",
+        "--tls-cert-file",
+        "/tls-cert",
+        "--tls-key-file",
+        "/tls-key",
+        "--runner-ca-file",
+        "/runner-ca",
+    ];
+    arguments.extend_from_slice(additional_arguments);
+    Cli::try_parse_from(arguments).unwrap()
+}
+
 #[test]
 fn production_requires_every_secret_path() {
     let err =
@@ -183,8 +208,32 @@ fn serve_defaults_match_operational_limits() {
     assert_eq!(cfg.database_acquire_timeout, Duration::from_secs(2));
     assert_eq!(cfg.database_pool_max, 16);
     assert_eq!(cfg.concurrency_limit, 256);
+    assert_eq!(cfg.connection_limit, 1024);
     assert_eq!(cfg.shutdown_drain_timeout, Duration::from_secs(30));
     assert_eq!(cfg.readiness_interval, Duration::from_secs(30));
+}
+
+#[test]
+fn zero_operational_limits_are_rejected() {
+    for (arguments, expected_error) in [
+        (
+            ["--connection-limit", "0"].as_slice(),
+            "connection limit must be greater than zero",
+        ),
+        (
+            ["--concurrency-limit", "0"].as_slice(),
+            "concurrency limit must be greater than zero",
+        ),
+        (
+            ["--request-timeout-seconds", "0"].as_slice(),
+            "request timeout must be greater than zero",
+        ),
+    ] {
+        let error = full_test_cli_with(arguments)
+            .into_serve_config()
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected_error);
+    }
 }
 
 #[tokio::test]

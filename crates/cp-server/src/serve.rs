@@ -13,9 +13,9 @@ use axum::{
 use cp_api::{AppState, auth::AuthMode, replay::NonceStore};
 use cp_kms::{KmsBackend, TransitKmsBackend};
 use cp_postgres::PostgresNonceStore;
+use hyper::server::conn::http1::Builder as Http1Builder;
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
-    server::conn::auto::Builder as AutoBuilder,
+    rt::{TokioIo, TokioTimer},
     server::graceful::{GracefulShutdown, Watcher},
     service::TowerToHyperService,
 };
@@ -108,6 +108,8 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         app,
         wait_for_shutdown(shutdown_rx.clone()),
         config.shutdown_drain_timeout,
+        config.connection_limit,
+        config.request_timeout,
     ));
     let probes = tokio::spawn(serve_probes(
         probe_listener,
@@ -227,16 +229,26 @@ pub async fn serve_mtls<F>(
     app: Router,
     shutdown: F,
     drain_timeout: Duration,
+    connection_limit: usize,
+    header_read_timeout: Duration,
 ) -> Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let connection_permits = Arc::new(Semaphore::new(connection_limit));
     let mut connections = JoinSet::new();
     let graceful = GracefulShutdown::new();
     tokio::pin!(shutdown);
 
     loop {
+        let permit = tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            permit = Arc::clone(&connection_permits).acquire_owned() => {
+                permit.map_err(|_| anyhow!("API listener failed"))?
+            }
+        };
         tokio::select! {
             biased;
             () = &mut shutdown => break,
@@ -246,7 +258,8 @@ where
                 let app = app.clone();
                 let watcher = graceful.watcher();
                 connections.spawn(async move {
-                    serve_connection(acceptor, stream, app, watcher).await;
+                    let _permit = permit;
+                    serve_connection(acceptor, stream, app, watcher, header_read_timeout).await;
                 });
             }
         }
@@ -267,6 +280,7 @@ async fn serve_connection(
     stream: tokio::net::TcpStream,
     app: Router,
     watcher: Watcher,
+    header_read_timeout: Duration,
 ) {
     let Ok(Ok(stream)) = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
         return;
@@ -281,7 +295,10 @@ async fn serve_connection(
     };
     let principal = certificate_principal(certificate);
     let service = TowerToHyperService::new(app.layer(Extension(principal)));
-    let builder = AutoBuilder::new(TokioExecutor::new());
+    let mut builder = Http1Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
     let _ = watcher
         .watch(builder.serve_connection(TokioIo::new(stream), service))
         .await;

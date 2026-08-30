@@ -53,7 +53,7 @@ pub fn build_server_tls(
         .with_client_cert_verifier(verifier)
         .with_single_cert(certificates, key)
         .map_err(|_| tls_configuration_error())?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 

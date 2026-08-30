@@ -154,6 +154,9 @@ pub struct ServeArgs {
     /// Maximum in-flight API requests.
     #[arg(long, default_value_t = 256)]
     concurrency_limit: usize,
+    /// Maximum admitted API TCP connections.
+    #[arg(long, default_value_t = 1024)]
+    connection_limit: usize,
     /// Maximum graceful shutdown drain duration, in seconds.
     #[arg(long, default_value_t = 30)]
     shutdown_drain_timeout_seconds: u64,
@@ -164,6 +167,15 @@ pub struct ServeArgs {
 
 impl ServeArgs {
     fn into_config(self, development: bool) -> Result<ServeConfig> {
+        if self.request_timeout_seconds == 0 {
+            bail!("request timeout must be greater than zero");
+        }
+        if self.concurrency_limit == 0 {
+            bail!("concurrency limit must be greater than zero");
+        }
+        if self.connection_limit == 0 {
+            bail!("connection limit must be greater than zero");
+        }
         let database_url_file = required_file(self.database_url_file, "database URL")?;
         let transit_token_file = required_file(self.transit_token_file, "Transit token")?;
         let transit_ca_cert_file = self.transit_ca_cert_file.map(SecretFile::new);
@@ -192,6 +204,7 @@ impl ServeArgs {
             database_acquire_timeout: Duration::from_secs(self.database_acquire_timeout_seconds),
             database_pool_max: self.database_pool_max,
             concurrency_limit: self.concurrency_limit,
+            connection_limit: self.connection_limit,
             shutdown_drain_timeout: Duration::from_secs(self.shutdown_drain_timeout_seconds),
             readiness_interval: Duration::from_secs(self.readiness_interval_seconds),
             transit_mode,
@@ -225,6 +238,8 @@ pub struct ServeConfig {
     pub database_pool_max: u32,
     /// Maximum in-flight API requests.
     pub concurrency_limit: usize,
+    /// Maximum admitted API TCP connections.
+    pub connection_limit: usize,
     /// Maximum graceful shutdown drain duration.
     pub shutdown_drain_timeout: Duration,
     /// Delay between aggregate readiness checks.
