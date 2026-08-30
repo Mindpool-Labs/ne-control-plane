@@ -3,18 +3,12 @@
 //! This module implements only the encrypt and decrypt HTTP boundary used by
 //! the control plane. It does not depend on, import, or name a KMS server.
 
-use std::{
-    fmt,
-    io::{BufReader, Cursor},
-    net::IpAddr,
-    path::PathBuf,
-    time::Duration,
-};
+use std::{fmt, net::IpAddr, path::PathBuf, time::Duration};
 
 use base64::Engine as _;
 use rand::RngCore as _;
 use reqwest::{
-    Client, Url,
+    Certificate, Client, Url,
     header::{AUTHORIZATION, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
@@ -78,17 +72,13 @@ impl TransitKmsBackend {
 
         if let Some(ca_cert_file) = &config.ca_cert_file {
             let ca_bytes = std::fs::read(ca_cert_file).map_err(|_| Self::configuration_error())?;
-            let mut reader = BufReader::new(Cursor::new(ca_bytes));
-            let mut found_certificate = false;
-            for certificate in rustls_pemfile::certs(&mut reader) {
-                let certificate = certificate.map_err(|_| Self::configuration_error())?;
-                let certificate = reqwest::Certificate::from_der(certificate.as_ref())
-                    .map_err(|_| Self::configuration_error())?;
-                builder = builder.add_root_certificate(certificate);
-                found_certificate = true;
-            }
-            if !found_certificate {
+            let certificates =
+                Certificate::from_pem_bundle(&ca_bytes).map_err(|_| Self::configuration_error())?;
+            if certificates.is_empty() {
                 return Err(Self::configuration_error());
+            }
+            for certificate in certificates {
+                builder = builder.add_root_certificate(certificate);
             }
         }
 
@@ -364,6 +354,49 @@ mod tests {
     use std::time::Duration;
 
     use super::{TransitConfig, TransitKmsBackend};
+
+    fn config_with_ca(ca_cert_file: std::path::PathBuf) -> TransitConfig {
+        TransitConfig {
+            endpoint: "https://kms.example.test".parse().unwrap(),
+            mount: "transit".to_owned(),
+            key_name: "snapshot-kek".to_owned(),
+            token_file: std::path::PathBuf::from("unused-by-construction"),
+            ca_cert_file: Some(ca_cert_file),
+            request_timeout: Duration::from_secs(1),
+            allow_loopback_http: false,
+        }
+    }
+
+    #[test]
+    fn transit_ca_bundle_rejects_empty_and_invalid_content_and_accepts_multiple_certificates() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let ca_file = directory.path().join("ca.pem");
+
+        std::fs::write(&ca_file, "").unwrap();
+        assert!(matches!(
+            TransitKmsBackend::new(config_with_ca(ca_file.clone())),
+            Err(crate::KmsError::Backend(message)) if message == "invalid transit configuration"
+        ));
+
+        std::fs::write(&ca_file, "not a PEM certificate").unwrap();
+        assert!(matches!(
+            TransitKmsBackend::new(config_with_ca(ca_file.clone())),
+            Err(crate::KmsError::Backend(message)) if message == "invalid transit configuration"
+        ));
+
+        let first_key = rcgen::KeyPair::generate().unwrap();
+        let first = rcgen::CertificateParams::new(vec!["first.example.test".to_owned()])
+            .unwrap()
+            .self_signed(&first_key)
+            .unwrap();
+        let second_key = rcgen::KeyPair::generate().unwrap();
+        let second = rcgen::CertificateParams::new(vec!["second.example.test".to_owned()])
+            .unwrap()
+            .self_signed(&second_key)
+            .unwrap();
+        std::fs::write(&ca_file, format!("{}{}", first.pem(), second.pem())).unwrap();
+        assert!(TransitKmsBackend::new(config_with_ca(ca_file)).is_ok());
+    }
 
     /// Catches returning a bearer credential that request diagnostics may
     /// expose because its sensitive bit was not set.

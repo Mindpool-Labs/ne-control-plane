@@ -3,11 +3,12 @@
 use anyhow::Result;
 use clap::Parser;
 use cp_postgres::PostgresNonceStore;
-use cp_server::{Cli, Command, serve};
+use cp_server::{Cli, Command, serve, tls::install_ring_provider};
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().json().init();
+    install_ring_provider()?;
     let cli = Cli::parse();
 
     match cli.command_name() {

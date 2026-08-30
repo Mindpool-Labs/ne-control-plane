@@ -50,7 +50,7 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
     let pool = postgres_pool_options(config.database_acquire_timeout, config.database_pool_max)
         .connect(&database_url)
         .await
-        .map_err(|_| anyhow!("PostgreSQL was unavailable"))?;
+        .map_err(initial_pool_connect_error)?;
     let store = PostgresNonceStore::new(pool);
     store
         .schema_is_current()
@@ -133,6 +133,44 @@ fn postgres_pool_options(acquire_timeout: Duration, max_connections: u32) -> PgP
     PgPoolOptions::new()
         .acquire_timeout(acquire_timeout)
         .max_connections(max_connections)
+}
+
+fn initial_pool_connect_error(error: sqlx::Error) -> anyhow::Error {
+    anyhow!(
+        "PostgreSQL initial pool connection failed: {}",
+        sqlx_startup_error_class(&error)
+    )
+}
+
+fn sqlx_startup_error_class(error: &sqlx::Error) -> &'static str {
+    match error {
+        sqlx::Error::Configuration(_) => "configuration",
+        sqlx::Error::InvalidArgument(_) => "invalid argument",
+        sqlx::Error::Database(_) => "database rejected",
+        sqlx::Error::Io(error) => io_error_class(error.kind()),
+        sqlx::Error::Tls(_) => "TLS",
+        sqlx::Error::Protocol(_) => "protocol",
+        sqlx::Error::PoolTimedOut => "pool timeout",
+        sqlx::Error::PoolClosed => "pool closed",
+        sqlx::Error::WorkerCrashed => "worker",
+        _ => "unavailable",
+    }
+}
+
+fn io_error_class(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::ConnectionRefused => "connection refused",
+        std::io::ErrorKind::TimedOut => "timed out",
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
+            "connection reset/aborted"
+        }
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::AddrInUse => {
+            "address unavailable/in use"
+        }
+        std::io::ErrorKind::NotConnected => "not connected",
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        _ => "network I/O",
+    }
 }
 
 fn apply_request_limits(
@@ -423,7 +461,10 @@ mod tests {
     };
     use tower::ServiceExt as _;
 
-    use super::{apply_request_limits, postgres_pool_options, run_readiness_cycle, supervise};
+    use super::{
+        apply_request_limits, postgres_pool_options, run_readiness_cycle, sqlx_startup_error_class,
+        supervise,
+    };
     use crate::Readiness;
 
     #[tokio::test]
@@ -474,6 +515,36 @@ mod tests {
         let options = postgres_pool_options(Duration::from_secs(2), 16);
         assert_eq!(options.get_acquire_timeout(), Duration::from_secs(2));
         assert_eq!(options.get_max_connections(), 16);
+    }
+
+    #[test]
+    fn sqlx_startup_classifier_never_includes_nested_error_text() {
+        let secret_shaped_detail = [
+            "postgres",
+            "://",
+            "user",
+            ":",
+            "redacted",
+            "@",
+            "database.invalid",
+            "/control_plane",
+        ]
+        .concat();
+        let errors = [
+            sqlx::Error::InvalidArgument(secret_shaped_detail.clone()),
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                secret_shaped_detail.clone(),
+            )),
+            sqlx::Error::Io(std::io::Error::other(secret_shaped_detail.clone())),
+        ];
+
+        for error in &errors {
+            let class = sqlx_startup_error_class(error);
+            assert!(!class.contains(&secret_shaped_detail), "{class}");
+        }
+        assert_eq!(sqlx_startup_error_class(&errors[1]), "connection refused");
+        assert_eq!(sqlx_startup_error_class(&errors[2]), "network I/O");
     }
 
     #[tokio::test]

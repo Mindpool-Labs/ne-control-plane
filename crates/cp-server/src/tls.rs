@@ -1,8 +1,6 @@
 //! Required-client-certificate Rustls configuration.
 
 use std::{
-    fs::File,
-    io::BufReader,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -11,7 +9,7 @@ use anyhow::{Result, anyhow};
 use cp_api::auth::ClientPrincipal;
 use rustls::{
     RootCertStore, ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier,
 };
 use sha2::{Digest as _, Sha256};
@@ -83,9 +81,8 @@ pub fn install_ring_provider() -> Result<()> {
 }
 
 fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let file = File::open(path).map_err(|_| tls_configuration_error())?;
-    let mut reader = BufReader::new(file);
-    let certificates = rustls_pemfile::certs(&mut reader)
+    let certificates = CertificateDer::pem_file_iter(path)
+        .map_err(|_| tls_configuration_error())?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| tls_configuration_error())?;
     if certificates.is_empty() {
@@ -95,13 +92,78 @@ fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 fn read_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    let file = File::open(path).map_err(|_| tls_configuration_error())?;
-    let mut reader = BufReader::new(file);
-    rustls_pemfile::private_key(&mut reader)
-        .map_err(|_| tls_configuration_error())?
-        .ok_or_else(tls_configuration_error)
+    PrivateKeyDer::from_pem_file(path).map_err(|_| tls_configuration_error())
 }
 
 fn tls_configuration_error() -> anyhow::Error {
     anyhow!("TLS configuration was invalid")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::{read_certificates, read_private_key};
+
+    #[test]
+    fn pem_loaders_reject_empty_and_malformed_files_with_a_sanitized_error() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let certificate_file = directory.path().join("certificate.pem");
+        let key_file = directory.path().join("key.pem");
+
+        std::fs::write(&certificate_file, "").unwrap();
+        assert_eq!(
+            read_certificates(&certificate_file)
+                .unwrap_err()
+                .to_string(),
+            "TLS configuration was invalid"
+        );
+        std::fs::write(&certificate_file, "not a PEM certificate").unwrap();
+        assert_eq!(
+            read_certificates(&certificate_file)
+                .unwrap_err()
+                .to_string(),
+            "TLS configuration was invalid"
+        );
+
+        std::fs::write(&key_file, "").unwrap();
+        assert_eq!(
+            read_private_key(&key_file).unwrap_err().to_string(),
+            "TLS configuration was invalid"
+        );
+        std::fs::write(&key_file, "not a PEM private key").unwrap();
+        assert_eq!(
+            read_private_key(&key_file).unwrap_err().to_string(),
+            "TLS configuration was invalid"
+        );
+    }
+
+    #[test]
+    fn pem_loaders_keep_certificate_bundles_and_generated_pkcs8_keys() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let certificate_file = directory.path().join("certificate.pem");
+        let key_file = directory.path().join("key.pem");
+        let first_key = rcgen::KeyPair::generate().unwrap();
+        let first = rcgen::CertificateParams::new(vec!["first.example.test".to_owned()])
+            .unwrap()
+            .self_signed(&first_key)
+            .unwrap();
+        let second_key = rcgen::KeyPair::generate().unwrap();
+        let second = rcgen::CertificateParams::new(vec!["second.example.test".to_owned()])
+            .unwrap()
+            .self_signed(&second_key)
+            .unwrap();
+        std::fs::write(
+            &certificate_file,
+            format!("{}{}", first.pem(), second.pem()),
+        )
+        .unwrap();
+        std::fs::write(&key_file, first_key.serialize_pem()).unwrap();
+
+        assert_eq!(read_certificates(&certificate_file).unwrap().len(), 2);
+        assert!(matches!(
+            read_private_key(&key_file).unwrap(),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(_)
+        ));
+    }
 }

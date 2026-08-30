@@ -401,8 +401,8 @@ dependencies = [
  "ne-attestation",
  "ne-seal",
  "rand 0.8.7",
+ "rcgen",
  "reqwest",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "tempfile",
@@ -429,17 +429,20 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "clap",
  "cp-api",
  "cp-kms",
  "cp-postgres",
+ "ed25519-dalek",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ne-attestation",
+ "ne-seal",
  "rcgen",
  "reqwest",
  "rustls",
- "rustls-pemfile",
  "serde",
  "sha2 0.10.9",
  "sqlx",
@@ -729,7 +732,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1465,7 +1468,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 [[package]]
 name = "ne-attestation"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6f005819d0b200f624e6e6b10d3f02437b14dac1#6f005819d0b200f624e6e6b10d3f02437b14dac1"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=eeed30b4cecf672ea02961de567ea63d6b749a63#eeed30b4cecf672ea02961de567ea63d6b749a63"
 dependencies = [
  "base64",
  "ecdsa",
@@ -1484,7 +1487,7 @@ dependencies = [
 [[package]]
 name = "ne-protocol"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6f005819d0b200f624e6e6b10d3f02437b14dac1#6f005819d0b200f624e6e6b10d3f02437b14dac1"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=eeed30b4cecf672ea02961de567ea63d6b749a63#eeed30b4cecf672ea02961de567ea63d6b749a63"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1501,7 +1504,7 @@ dependencies = [
 [[package]]
 name = "ne-seal"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6f005819d0b200f624e6e6b10d3f02437b14dac1#6f005819d0b200f624e6e6b10d3f02437b14dac1"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=eeed30b4cecf672ea02961de567ea63d6b749a63#eeed30b4cecf672ea02961de567ea63d6b749a63"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -1511,10 +1514,12 @@ dependencies = [
  "ne-attestation",
  "ne-protocol",
  "rand 0.8.7",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 1.0.69",
+ "tokio",
  "zeroize",
 ]
 
@@ -1951,7 +1956,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2184,7 +2189,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2200,15 +2205,6 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -2700,7 +2696,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
