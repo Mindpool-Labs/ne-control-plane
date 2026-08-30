@@ -796,7 +796,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 [[package]]
 name = "ne-attestation"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6e4e03910b76586e47279d1c16c73b2d0bd625cd#6e4e03910b76586e47279d1c16c73b2d0bd625cd"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6f005819d0b200f624e6e6b10d3f02437b14dac1#6f005819d0b200f624e6e6b10d3f02437b14dac1"
 dependencies = [
  "base64",
  "ecdsa",
@@ -815,7 +815,7 @@ dependencies = [
 [[package]]
 name = "ne-protocol"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6e4e03910b76586e47279d1c16c73b2d0bd625cd#6e4e03910b76586e47279d1c16c73b2d0bd625cd"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6f005819d0b200f624e6e6b10d3f02437b14dac1#6f005819d0b200f624e6e6b10d3f02437b14dac1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -832,7 +832,7 @@ dependencies = [
 [[package]]
 name = "ne-seal"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6e4e03910b76586e47279d1c16c73b2d0bd625cd#6e4e03910b76586e47279d1c16c73b2d0bd625cd"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=6f005819d0b200f624e6e6b10d3f02437b14dac1#6f005819d0b200f624e6e6b10d3f02437b14dac1"
 dependencies = [
  "aes-gcm",
  "base64",

@@ -6,8 +6,8 @@
 //!
 //! # Two fields named "nonce" mean different things
 //!
-//! `wrap_nonce_b64` is the AES-GCM nonce that wrapped the DEK. It is 12 bytes
-//! and it is not secret.
+//! `wrap_nonce_b64` is either the 12-byte AES-GCM nonce that wrapped the DEK,
+//! or empty for an opaque KMS envelope. It is not secret.
 //!
 //! `nonce_b64` is the attestation challenge nonce. It is 16..=64 bytes and it
 //! is what anti-replay is enforced on.
@@ -115,7 +115,7 @@ impl std::fmt::Debug for WrapDekRequest {
 pub struct WrapDekResponse {
     /// Base64 of the AES-256-GCM ciphertext.
     pub wrapped_dek_b64: String,
-    /// Base64 of the 12-byte GCM nonce.
+    /// Base64 of the 12-byte GCM nonce, or empty for an opaque KMS envelope.
     pub wrap_nonce_b64: String,
 }
 
@@ -125,7 +125,8 @@ pub struct WrapDekResponse {
 pub struct ReleaseDekRequest {
     /// Base64 of the wrapped DEK ciphertext.
     pub wrapped_dek_b64: String,
-    /// Base64 of the 12-byte **GCM wrap** nonce. Not the challenge.
+    /// Base64 of the 12-byte **GCM wrap** nonce, or empty for an opaque KMS
+    /// envelope. Not the challenge.
     pub wrap_nonce_b64: String,
     /// ULID/ID of the snapshot.
     pub snapshot_id: String,
@@ -240,12 +241,13 @@ pub async fn wrap_dek(
     // auth
     state.token.check(bearer(&headers))?;
 
-    // wrap — any failure is a backend fault, so this is a 500 and never a 403
+    // wrap — a dependency failure is a 503; other backend faults are 500.
     let wrapped = state.kms.wrap(&dek, &ctx).await?;
+    let (ciphertext, nonce) = wrapped.into_wire();
 
     Ok(Json(WrapDekResponse {
-        wrapped_dek_b64: B64.encode(&wrapped.ciphertext),
-        wrap_nonce_b64: B64.encode(wrapped.nonce),
+        wrapped_dek_b64: B64.encode(ciphertext),
+        wrap_nonce_b64: B64.encode(nonce),
     }))
 }
 
@@ -267,7 +269,8 @@ pub async fn wrap_dek(
 /// # Errors
 ///
 /// 400 on malformed input, 401 on a bad token, 403 on a gate denial, a replay,
-/// or an unwrap authentication failure, 500 on an internal fault.
+/// or an unwrap authentication failure, 503 on dependency unavailability, and
+/// 500 on another internal fault.
 pub async fn release_dek(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -275,7 +278,7 @@ pub async fn release_dek(
 ) -> Result<Json<ReleaseDekResponse>, ApiError> {
     // ---- validate -------------------------------------------------------
     let challenge = decode_challenge_nonce(&body.nonce_b64)?;
-    let wrapped = WrappedDek::from_parts(
+    let wrapped = WrappedDek::from_wire(
         decode_b64("wrapped_dek_b64", &body.wrapped_dek_b64)?,
         &decode_b64("wrap_nonce_b64", &body.wrap_nonce_b64)?,
     )?;

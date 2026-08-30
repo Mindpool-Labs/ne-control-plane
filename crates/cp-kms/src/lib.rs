@@ -144,6 +144,16 @@ impl<'a> BindingContext<'a> {
     pub const fn policy(&self) -> &'a SealingPolicy {
         self.policy
     }
+
+    /// The runtime-defined associated data for this DEK-wrap binding.
+    #[must_use]
+    pub fn associated_data(&self) -> Vec<u8> {
+        ne_seal::kek::dek_wrap_associated_data(
+            self.snapshot_id,
+            self.manifest_canonical_sha256,
+            self.policy,
+        )
+    }
 }
 
 /// A wrapped DEK: the AES-256-GCM ciphertext and the nonce that produced it.
@@ -155,11 +165,19 @@ impl<'a> BindingContext<'a> {
 /// itself in `ne_seal::orchestration`. Returning `DekEnvelope` would force
 /// `cp-api` to invent a value for a field nothing reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WrappedDek {
-    /// AES-256-GCM ciphertext of the 32-byte DEK under the KEK.
-    pub ciphertext: Vec<u8>,
-    /// The GCM nonce used for this wrap.
-    pub nonce: [u8; WRAP_NONCE_LEN],
+pub enum WrappedDek {
+    /// AES-256-GCM ciphertext under the software backend's KEK.
+    SoftwareAesGcm {
+        /// AES-256-GCM ciphertext of the 32-byte DEK under the KEK.
+        ciphertext: Vec<u8>,
+        /// The GCM nonce used for this wrap.
+        nonce: [u8; WRAP_NONCE_LEN],
+    },
+    /// Opaque ciphertext held by an external KMS.
+    OpaqueKms {
+        /// The KMS-owned ciphertext; its format is backend-specific.
+        ciphertext: Vec<u8>,
+    },
 }
 
 impl WrappedDek {
@@ -167,16 +185,30 @@ impl WrappedDek {
     ///
     /// # Errors
     ///
-    /// Returns [`KmsError::InvalidWrapNonce`] if `nonce` is not exactly
-    /// [`WRAP_NONCE_LEN`] bytes. The reference wire schema permits an empty
-    /// `wrap_nonce_b64` for KMS-held wraps, so this is a reachable client
-    /// input and not an internal fault — it must map to 400, never to the 403
-    /// that a genuine authentication failure earns.
-    pub fn from_parts(ciphertext: Vec<u8>, nonce: &[u8]) -> Result<Self, KmsError> {
-        let nonce: [u8; WRAP_NONCE_LEN] = nonce
-            .try_into()
-            .map_err(|_| KmsError::InvalidWrapNonce { got: nonce.len() })?;
-        Ok(Self { ciphertext, nonce })
+    /// Returns [`KmsError::InvalidWrapNonce`] if `nonce` is neither empty nor
+    /// exactly [`WRAP_NONCE_LEN`] bytes. An empty nonce is the wire marker for
+    /// an opaque KMS envelope, while any other non-AES-GCM width is malformed
+    /// input and must map to 400.
+    pub fn from_wire(ciphertext: Vec<u8>, nonce: &[u8]) -> Result<Self, KmsError> {
+        match nonce {
+            [] => Ok(Self::OpaqueKms { ciphertext }),
+            nonce if nonce.len() == WRAP_NONCE_LEN => {
+                let nonce: [u8; WRAP_NONCE_LEN] = nonce
+                    .try_into()
+                    .map_err(|_| KmsError::InvalidWrapNonce { got: nonce.len() })?;
+                Ok(Self::SoftwareAesGcm { ciphertext, nonce })
+            }
+            _ => Err(KmsError::InvalidWrapNonce { got: nonce.len() }),
+        }
+    }
+
+    /// Convert this envelope to its stable wire representation.
+    #[must_use]
+    pub fn into_wire(self) -> (Vec<u8>, Vec<u8>) {
+        match self {
+            Self::SoftwareAesGcm { ciphertext, nonce } => (ciphertext, nonce.to_vec()),
+            Self::OpaqueKms { ciphertext } => (ciphertext, Vec::new()),
+        }
     }
 }
 
@@ -206,6 +238,16 @@ pub enum KmsError {
         /// The length actually supplied.
         got: usize,
     },
+
+    /// An envelope belongs to another KMS backend. This is a backend
+    /// selection fault, not a client authentication denial.
+    #[error("wrapped DEK is not a software AES-GCM envelope")]
+    InvalidEnvelopeKind,
+
+    /// A required KMS dependency is unavailable. The detail is for sanitized
+    /// server-side diagnostics only and must never reach the client.
+    #[error("kms dependency unavailable: {0}")]
+    Unavailable(String),
 
     /// The backend itself failed: bad key material, an unreachable KMS, or a
     /// response the backend could not parse. A fault, not a denial — map to
@@ -332,7 +374,7 @@ impl KmsBackend for SoftwareKmsBackend {
         )
         .map_err(|e| KmsError::from_seal(&e))?;
 
-        WrappedDek::from_parts(envelope.wrapped_dek, &envelope.wrap_nonce)
+        WrappedDek::from_wire(envelope.wrapped_dek, &envelope.wrap_nonce)
     }
 
     async fn unwrap(
@@ -340,13 +382,18 @@ impl KmsBackend for SoftwareKmsBackend {
         wrapped: &WrappedDek,
         ctx: &BindingContext<'_>,
     ) -> Result<Zeroizing<[u8; 32]>, KmsError> {
+        let (ciphertext, nonce) = match wrapped {
+            WrappedDek::SoftwareAesGcm { ciphertext, nonce } => (ciphertext, nonce),
+            WrappedDek::OpaqueKms { .. } => return Err(KmsError::InvalidEnvelopeKind),
+        };
+
         // `kek_provider` is inert on this path: `unwrap_dek` never reads it,
         // and the release-dek request carries no such field. It is set here
         // only to satisfy the struct.
         let envelope = DekEnvelope {
             kek_provider: KekProvider::ControlPlane,
-            wrapped_dek: wrapped.ciphertext.clone(),
-            wrap_nonce: wrapped.nonce.to_vec(),
+            wrapped_dek: ciphertext.clone(),
+            wrap_nonce: nonce.to_vec(),
         };
         ne_seal::kek::unwrap_dek(
             &envelope,
@@ -508,8 +555,10 @@ mod tests {
     async fn unwrap_fails_with_tampered_nonce() {
         let backend = SoftwareKmsBackend::new(kek(1));
         let p = policy();
-        let mut w = backend.wrap(&dek(), &ctx("01SNAP", MH, &p)).await.unwrap();
-        w.nonce[0] ^= 0xFF;
+        let w = backend.wrap(&dek(), &ctx("01SNAP", MH, &p)).await.unwrap();
+        let (ciphertext, mut nonce) = w.into_wire();
+        nonce[0] ^= 0xFF;
+        let w = WrappedDek::from_wire(ciphertext, &nonce).unwrap();
 
         let err = backend
             .unwrap(&w, &ctx("01SNAP", MH, &p))
@@ -524,8 +573,10 @@ mod tests {
     async fn unwrap_fails_with_bit_flipped_ciphertext() {
         let backend = SoftwareKmsBackend::new(kek(1));
         let p = policy();
-        let mut w = backend.wrap(&dek(), &ctx("01SNAP", MH, &p)).await.unwrap();
-        w.ciphertext[0] ^= 0xFF;
+        let w = backend.wrap(&dek(), &ctx("01SNAP", MH, &p)).await.unwrap();
+        let (mut ciphertext, nonce) = w.into_wire();
+        ciphertext[0] ^= 0xFF;
+        let w = WrappedDek::from_wire(ciphertext, &nonce).unwrap();
 
         let err = backend
             .unwrap(&w, &ctx("01SNAP", MH, &p))
@@ -547,27 +598,72 @@ mod tests {
         let a = backend.wrap(&d, &ctx("01SNAP", MH, &p)).await.unwrap();
         let b = backend.wrap(&d, &ctx("01SNAP", MH, &p)).await.unwrap();
 
-        assert_ne!(a.nonce, b.nonce);
-        assert_ne!(a.ciphertext, b.ciphertext);
+        let (a_ciphertext, a_nonce) = a.into_wire();
+        let (b_ciphertext, b_nonce) = b.into_wire();
+        assert_ne!(a_nonce, b_nonce);
+        assert_ne!(a_ciphertext, b_ciphertext);
     }
 
-    /// A wrap nonce of the wrong length is a client error, not a denial.
-    ///
-    /// The reference wire schema explicitly permits an empty `wrap_nonce_b64`
-    /// for KMS-held wraps, so this input is reachable. It must not be
-    /// reported as a failed attestation.
+    /// An empty wire nonce is the stable representation of an opaque KMS
+    /// envelope; it is not a malformed AES-GCM nonce.
     #[test]
-    fn wrong_length_wrap_nonce_is_a_client_error() {
-        for bad in [vec![], vec![0u8; 11], vec![0u8; 13], vec![0u8; 32]] {
+    fn empty_nonce_is_an_opaque_kms_envelope() {
+        let wrapped = WrappedDek::from_wire(b"vault:v1:ciphertext".to_vec(), &[]).unwrap();
+
+        assert!(matches!(wrapped, WrappedDek::OpaqueKms { .. }));
+        assert!(wrapped.into_wire().1.is_empty());
+    }
+
+    /// A twelve-byte wire nonce is the stable representation of a software
+    /// AES-GCM envelope.
+    #[test]
+    fn twelve_byte_nonce_is_a_software_envelope() {
+        let wrapped = WrappedDek::from_wire(vec![7; 48], &[3; 12]).unwrap();
+
+        assert!(matches!(wrapped, WrappedDek::SoftwareAesGcm { .. }));
+    }
+
+    /// All non-empty nonce widths other than AES-GCM's twelve bytes remain
+    /// malformed client input.
+    #[test]
+    fn unsupported_nonce_lengths_are_client_errors() {
+        for bad in [vec![0u8; 1], vec![0u8; 11], vec![0u8; 13], vec![0u8; 32]] {
             let n = bad.len();
-            let err = WrappedDek::from_parts(vec![0u8; 48], &bad).unwrap_err();
+            let err = WrappedDek::from_wire(vec![0u8; 48], &bad).unwrap_err();
             assert!(
                 matches!(err, KmsError::InvalidWrapNonce { got } if got == n),
                 "length {n} gave {err:?}"
             );
         }
+    }
 
-        assert!(WrappedDek::from_parts(vec![0u8; 48], &[0u8; 12]).is_ok());
+    /// The software backend must not reinterpret an opaque KMS ciphertext as
+    /// an AES-GCM envelope under its in-process KEK.
+    #[tokio::test]
+    async fn software_backend_rejects_an_opaque_kms_envelope() {
+        let backend = SoftwareKmsBackend::new(kek(1));
+        let p = policy();
+        let wrapped = WrappedDek::from_wire(b"vault:v1:ciphertext".to_vec(), &[]).unwrap();
+
+        let err = backend
+            .unwrap(&wrapped, &ctx("01SNAP", MH, &p))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, KmsError::InvalidEnvelopeKind));
+    }
+
+    /// The control plane derives its AAD through the runtime helper, so both
+    /// sides bind the exact same domain and canonical policy bytes.
+    #[test]
+    fn binding_context_uses_the_runtime_dek_wrap_associated_data() {
+        let p = policy();
+        let binding = ctx("01SNAP", MH, &p);
+
+        assert_eq!(
+            binding.associated_data(),
+            ne_seal::kek::dek_wrap_associated_data("01SNAP", MH, &p)
+        );
     }
 
     /// Every rejected binding shape, and the accepted one.
@@ -687,9 +783,14 @@ mod tests {
 
         let canonical = String::from_utf8(ne_seal::kek::policy_canonical_bytes(&p)).unwrap();
 
-        // The canonical form emits the exact u64.
+        // The runtime canonical form emits exact u64 values as strings, which
+        // keeps their representation stable across JSON implementations.
         assert!(
-            canonical.contains("\"min_tcb\":792633534417207304"),
+            canonical.contains("\"min_tcb\":\"792633534417207304\""),
+            "{canonical}"
+        );
+        assert!(
+            canonical.contains("\"guest_policy\":\"196608\""),
             "{canonical}"
         );
         // A rounded decimal representation is not valid for this field.

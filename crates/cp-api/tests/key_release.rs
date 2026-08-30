@@ -439,7 +439,8 @@ async fn malformed_fields_are_400_not_403() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "wrap case: {name}");
     }
 
-    // release-dek only: the challenge-nonce bound and the wrap-nonce width.
+    // release-dek only: the challenge-nonce bound and invalid non-empty
+    // wrap-nonce widths. An empty wrap nonce is the opaque-KMS marker.
     let release_cases: Vec<(&str, serde_json::Value)> = vec![
         ("challenge nonce too short", {
             let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
@@ -451,14 +452,24 @@ async fn malformed_fields_are_400_not_403() {
             b["nonce_b64"] = B64.encode([1u8; 65]).into();
             b
         }),
-        ("wrap nonce empty", {
+        ("wrap nonce one byte", {
             let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
-            b["wrap_nonce_b64"] = "".into();
+            b["wrap_nonce_b64"] = B64.encode([0u8; 1]).into();
             b
         }),
-        ("wrap nonce wrong width", {
+        ("wrap nonce eleven bytes", {
             let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
             b["wrap_nonce_b64"] = B64.encode([0u8; 11]).into();
+            b
+        }),
+        ("wrap nonce thirteen bytes", {
+            let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
+            b["wrap_nonce_b64"] = B64.encode([0u8; 13]).into();
+            b
+        }),
+        ("wrap nonce thirty-two bytes", {
+            let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
+            b["wrap_nonce_b64"] = B64.encode([0u8; 32]).into();
             b
         }),
     ];
@@ -467,6 +478,28 @@ async fn malformed_fields_are_400_not_403() {
         let (status, _) = send(&app, post("/v1/seal/release-dek", Some(TOKEN), body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "release case: {name}");
     }
+}
+
+/// An empty wrap nonce is the opaque-KMS wire marker, not malformed input.
+/// The software backend cannot unwrap it, so it fails as a backend fault only
+/// after request validation and policy evaluation complete.
+#[tokio::test]
+async fn opaque_kms_envelope_is_not_a_bad_request() {
+    let app = app();
+    let (ev, nonce) = evidence();
+
+    let (status, err) = send(
+        &app,
+        post(
+            "/v1/seal/release-dek",
+            Some(TOKEN),
+            release_body(&B64.encode(b"vault:v1:ciphertext"), "", &ev, &nonce, 300),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    assert_eq!(err["reason"], "internal error");
 }
 
 /// The challenge nonce must be the one inside the evidence. Otherwise the gate
