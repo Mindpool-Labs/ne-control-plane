@@ -30,9 +30,11 @@ use rcgen::{
 use tempfile::TempDir;
 use tokio::{
     process::{Child, Command},
+    sync::Barrier,
     task::JoinSet,
     time::{Instant, sleep},
 };
+use zeroize::Zeroizing;
 
 const MANIFEST_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SNAPSHOT_ID: &str = "01J0SNAPSHOTKEYRELEASE";
@@ -72,6 +74,7 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
     .await?;
 
     server.stop().await?;
+    environment.restart_postgres().await?;
     server = RunningServer::start(&environment, &certificates)
         .await
         .context("start restarted cp-server")?;
@@ -80,7 +83,13 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
 
     assert_binding_mutations_are_denied(&runtime, &seal, &signing_key, &policy).await?;
 
-    environment.replace_transit_token()?;
+    environment.replace_transit_token(&environment.invalid_transit_token_file)?;
+    assert_wrap_unavailable(
+        runtime
+            .wrap_dek(&DEK, SNAPSHOT_ID, MANIFEST_HASH, &policy)
+            .await,
+    )?;
+    environment.replace_transit_token(&environment.next_transit_token_file)?;
     let rotated_seal = wrap_seal(&runtime, &policy).await?;
     let rotated_evidence = evidence(&signing_key, &policy, 6)?;
     assert_eq!(
@@ -107,11 +116,10 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
             .release_dek(&unavailable_seal, &unavailable_evidence)
             .await,
     )?;
-    let recovered_seal = wrap_seal(&runtime, &policy).await?;
     let recovered_evidence = evidence(&signing_key, &policy, 8)?;
     assert_eq!(
         *runtime
-            .release_dek(&recovered_seal, &recovered_evidence)
+            .release_dek(&unavailable_seal, &recovered_evidence)
             .await?,
         DEK
     );
@@ -124,10 +132,9 @@ struct IntegrationEnvironment {
     database_url_file: PathBuf,
     transit_token_file: PathBuf,
     next_transit_token_file: PathBuf,
-    transit_url: String,
-    compose_file: PathBuf,
-    compose_env_file: PathBuf,
-    compose_project: String,
+    invalid_transit_token_file: PathBuf,
+    postgres_container_id: String,
+    openbao_container_id: String,
 }
 
 impl IntegrationEnvironment {
@@ -136,48 +143,154 @@ impl IntegrationEnvironment {
             database_url_file: required_path("CP_TEST_DATABASE_URL_FILE")?,
             transit_token_file: required_path("CP_TEST_TRANSIT_TOKEN_FILE")?,
             next_transit_token_file: required_path("CP_TEST_NEXT_TRANSIT_TOKEN_FILE")?,
-            transit_url: required_value("CP_TEST_TRANSIT_URL")?,
-            compose_file: required_path("CP_TEST_COMPOSE_FILE")?,
-            compose_env_file: required_path("CP_TEST_COMPOSE_ENV_FILE")?,
-            compose_project: required_value("CP_TEST_COMPOSE_PROJECT")?,
+            invalid_transit_token_file: required_path("CP_TEST_INVALID_TRANSIT_TOKEN_FILE")?,
+            postgres_container_id: required_value("CP_TEST_POSTGRES_CONTAINER_ID")?,
+            openbao_container_id: required_value("CP_TEST_OPENBAO_CONTAINER_ID")?,
         })
     }
 
-    async fn compose(&self, action: &str, service: &str) -> Result<()> {
+    fn server_pid_file(&self) -> PathBuf {
+        self.database_url_file.with_file_name("cp-server.pid")
+    }
+
+    fn write_server_pid(&self, pid: u32) -> Result<()> {
+        std::fs::write(self.server_pid_file(), pid.to_string())
+            .context("record cp-server process identifier")
+    }
+
+    fn remove_server_pid(&self) -> Result<()> {
+        match std::fs::remove_file(self.server_pid_file()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => bail!("remove cp-server process identifier failed"),
+        }
+    }
+
+    async fn docker(&self, args: &[&str], context: &'static str) -> Result<()> {
         let status = Command::new("docker")
-            .args(["compose", "--env-file"])
-            .arg(&self.compose_env_file)
-            .args(["--project-name", &self.compose_project, "--file"])
-            .arg(&self.compose_file)
-            .args([action, service])
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await
-            .context("run integration compose command")?;
+            .context(context)?;
         if status.success() {
             Ok(())
         } else {
-            bail!("integration compose {action} for {service} failed")
+            bail!("{context} failed")
         }
     }
 
-    fn replace_transit_token(&self) -> Result<()> {
+    async fn published_port(&self, container_id: &str, container_port: &str) -> Result<String> {
+        let output = Command::new("docker")
+            .args(["port", container_id, container_port])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .context("read integration container port")?;
+        if !output.status.success() {
+            bail!("read integration container port failed")
+        }
+        let address = std::str::from_utf8(&output.stdout)
+            .map_err(|_| anyhow!("integration container port was invalid"))?
+            .trim();
+        if !address.starts_with("127.0.0.1:") || address.len() <= "127.0.0.1:".len() {
+            bail!("integration container port was not loopback")
+        }
+        Ok(address.to_owned())
+    }
+
+    async fn transit_url(&self) -> Result<String> {
+        Ok(format!(
+            "http://{}",
+            self.published_port(&self.openbao_container_id, "8200")
+                .await?
+        ))
+    }
+
+    fn replace_transit_token(&self, source: &PathBuf) -> Result<()> {
         let replacement = self.transit_token_file.with_extension("next");
-        std::fs::copy(&self.next_transit_token_file, &replacement)
-            .context("copy replacement Transit token")?;
+        std::fs::copy(source, &replacement).context("copy replacement Transit token")?;
         std::fs::rename(replacement, &self.transit_token_file)
             .context("atomically replace Transit token")?;
         Ok(())
     }
 
     async fn pause_openbao(&self) -> Result<()> {
-        self.compose("pause", "openbao").await
+        self.docker(&["pause", &self.openbao_container_id], "pause OpenBao")
+            .await
     }
 
     async fn unpause_openbao(&self) -> Result<()> {
-        self.compose("unpause", "openbao").await?;
-        wait_for_ready(&format!("{}/v1/sys/health", self.transit_url)).await
+        self.docker(&["unpause", &self.openbao_container_id], "unpause OpenBao")
+            .await?;
+        wait_for_ready(&format!("{}/v1/sys/health", self.transit_url().await?)).await
+    }
+
+    async fn restart_postgres(&self) -> Result<()> {
+        self.docker(
+            &["restart", "--time", "5", &self.postgres_container_id],
+            "restart PostgreSQL",
+        )
+        .await?;
+        self.wait_for_healthy(&self.postgres_container_id).await?;
+        self.replace_database_address(
+            &self
+                .published_port(&self.postgres_container_id, "5432")
+                .await?,
+        )
+    }
+
+    async fn wait_for_healthy(&self, container_id: &str) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    "{{.State.Health.Status}}",
+                    container_id,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .await
+                .context("read integration container health")?;
+            if output.status.success() && output.stdout.trim_ascii() == b"healthy" {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for integration container health")
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn replace_database_address(&self, address: &str) -> Result<()> {
+        let current = Zeroizing::new(
+            std::fs::read(&self.database_url_file)
+                .map_err(|_| anyhow!("read database URL failed"))?,
+        );
+        let at = current
+            .iter()
+            .position(|byte| *byte == b'@')
+            .ok_or_else(|| anyhow!("database URL was invalid"))?;
+        let path = current[at + 1..]
+            .iter()
+            .position(|byte| *byte == b'/')
+            .map(|offset| at + 1 + offset)
+            .ok_or_else(|| anyhow!("database URL was invalid"))?;
+        let mut replacement = Zeroizing::new(Vec::with_capacity(current.len() + address.len()));
+        replacement.extend_from_slice(&current[..=at]);
+        replacement.extend_from_slice(address.as_bytes());
+        replacement.extend_from_slice(&current[path..]);
+        let temporary = self.database_url_file.with_extension("replacement");
+        std::fs::write(&temporary, &*replacement)
+            .map_err(|_| anyhow!("write replacement database URL failed"))?;
+        std::fs::rename(temporary, &self.database_url_file)
+            .map_err(|_| anyhow!("replace database URL failed"))?;
+        Ok(())
     }
 }
 
@@ -244,6 +357,7 @@ impl Certificates {
 struct RunningServer {
     child: Child,
     api_port: u16,
+    pid_file: PathBuf,
 }
 
 impl RunningServer {
@@ -254,7 +368,10 @@ impl RunningServer {
         let api_port = free_port()?;
         let probe_port = free_port()?;
         let binary = env!("CARGO_BIN_EXE_cp-server");
-        let mut child = Command::new(binary)
+        let transit_url = environment.transit_url().await?;
+        let mut command = Command::new(binary);
+        command
+            .kill_on_drop(true)
             .arg("--development")
             .arg("serve")
             .arg("--database-url-file")
@@ -262,7 +379,7 @@ impl RunningServer {
             .arg("--transit-token-file")
             .arg(&environment.transit_token_file)
             .arg("--transit-url")
-            .arg(&environment.transit_url)
+            .arg(transit_url)
             .args([
                 "--transit-mount",
                 "transit",
@@ -278,14 +395,20 @@ impl RunningServer {
             .args(["--api-bind", &format!("127.0.0.1:{api_port}")])
             .args(["--probe-bind", &format!("127.0.0.1:{probe_port}")])
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("start cp-server")?;
+            .stderr(Stdio::piped());
+        remove_integration_environment(&mut command);
+        let mut child = command.spawn().context("start cp-server")?;
+        environment.write_server_pid(
+            child
+                .id()
+                .ok_or_else(|| anyhow!("read cp-server process identifier failed"))?,
+        )?;
         let readiness = format!("http://127.0.0.1:{probe_port}/readyz");
         if let Err(error) = wait_for_ready(&readiness).await {
             let exited = child.try_wait()?.is_some();
             if exited {
                 let output = child.wait_with_output().await?;
+                environment.remove_server_pid()?;
                 let detail = String::from_utf8_lossy(&output.stderr);
                 let class = if detail
                     .contains("PostgreSQL initial pool connection failed: configuration")
@@ -333,9 +456,15 @@ impl RunningServer {
                 );
             }
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            environment.remove_server_pid()?;
             return Err(error.context("cp-server probe did not become ready"));
         }
-        Ok(Self { child, api_port })
+        Ok(Self {
+            child,
+            api_port,
+            pid_file: environment.server_pid_file(),
+        })
     }
 
     fn endpoint(&self) -> String {
@@ -345,24 +474,41 @@ impl RunningServer {
     async fn stop(&mut self) -> Result<()> {
         self.child.kill().await.context("stop cp-server")?;
         self.child.wait().await.context("wait for cp-server")?;
-        Ok(())
+        match std::fs::remove_file(&self.pid_file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => bail!("remove cp-server process identifier failed"),
+        }
     }
 }
 
 async fn migrate(environment: &IntegrationEnvironment) -> Result<()> {
-    let status = Command::new(env!("CARGO_BIN_EXE_cp-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cp-server"));
+    command
         .arg("migrate")
         .arg("--database-url-file")
         .arg(&environment.database_url_file)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .context("run cp-server migrations")?;
+        .stderr(Stdio::null());
+    remove_integration_environment(&mut command);
+    let status = command.status().await.context("run cp-server migrations")?;
     if status.success() {
         Ok(())
     } else {
         bail!("cp-server migration failed")
+    }
+}
+
+fn remove_integration_environment(command: &mut Command) {
+    for name in [
+        "CP_TEST_DATABASE_URL_FILE",
+        "CP_TEST_TRANSIT_TOKEN_FILE",
+        "CP_TEST_NEXT_TRANSIT_TOKEN_FILE",
+        "CP_TEST_INVALID_TRANSIT_TOKEN_FILE",
+        "CP_TEST_POSTGRES_CONTAINER_ID",
+        "CP_TEST_OPENBAO_CONTAINER_ID",
+    ] {
+        command.env_remove(name);
     }
 }
 
@@ -380,7 +526,7 @@ fn runtime_client(
         },
         Arc::new(now),
     )
-    .map_err(|error| anyhow!("construct runtime mTLS client: {error}"))
+    .map_err(|_| anyhow!("construct runtime mTLS client failed"))
 }
 
 fn policy(signing_key: &SigningKey) -> SealingPolicy {
@@ -441,13 +587,19 @@ async fn assert_single_winner(
     evidence: Evidence,
 ) -> Result<()> {
     let runtime = Arc::new(runtime_client(server, certificates)?);
+    let barrier = Arc::new(Barrier::new(65));
     let mut releases = JoinSet::new();
     for _ in 0..64 {
         let runtime = Arc::clone(&runtime);
         let seal = seal.clone();
         let evidence = evidence.clone();
-        releases.spawn(async move { runtime.release_dek(&seal, &evidence).await });
+        let barrier = Arc::clone(&barrier);
+        releases.spawn(async move {
+            barrier.wait().await;
+            runtime.release_dek(&seal, &evidence).await
+        });
     }
+    barrier.wait().await;
     let mut successes = 0;
     let mut denials = 0;
     while let Some(result) = releases.join_next().await {
@@ -510,7 +662,7 @@ fn assert_denial_error(error: ne_seal::SealError) -> Result<()> {
         ne_seal::SealError::ControlPlaneRelease(
             ne_seal::key_release_cp::ControlPlaneError::Denied(_),
         ) => Ok(()),
-        other => Err(anyhow!("expected denial, got {other}")),
+        _ => Err(anyhow!("expected release denial")),
     }
 }
 
@@ -520,7 +672,17 @@ fn assert_unavailable<T>(result: Result<T, ne_seal::SealError>) -> Result<()> {
             ne_seal::key_release_cp::ControlPlaneError::Transport(message),
         )) if message.contains("503") => Ok(()),
         Ok(_) => bail!("request unexpectedly succeeded during Transit outage"),
-        Err(error) => Err(anyhow!("expected 503 during Transit outage, got {error}")),
+        Err(_) => Err(anyhow!("expected 503 during Transit outage")),
+    }
+}
+
+fn assert_wrap_unavailable<T>(result: Result<T, ne_seal::SealError>) -> Result<()> {
+    match result {
+        Err(ne_seal::SealError::ControlPlaneRelease(
+            ne_seal::key_release_cp::ControlPlaneError::Transport(message),
+        )) if message.contains("503") => Ok(()),
+        Ok(_) => bail!("wrap unexpectedly succeeded with an invalid Transit token"),
+        Err(_) => Err(anyhow!("expected 503 for invalid Transit token")),
     }
 }
 
@@ -569,7 +731,9 @@ fn tls_client(
 }
 
 async fn wait_for_ready(url: &str) -> Result<()> {
-    let client = reqwest::Client::builder().build()?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if client
