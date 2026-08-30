@@ -32,6 +32,10 @@
 use ne_seal::types::{DekEnvelope, KekProvider, SealingPolicy};
 use zeroize::Zeroizing;
 
+mod transit;
+
+pub use transit::{TransitConfig, TransitKmsBackend};
+
 /// Length in bytes of an AES-GCM wrap nonce.
 pub const WRAP_NONCE_LEN: usize = 12;
 
