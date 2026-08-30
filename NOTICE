@@ -18,7 +18,8 @@ WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 License boundary
 
-This work is the BSL-1.1 control plane. The NeuronEdge Enclave runtime is a
+This work uses the Business Source License 1.1. Cargo manifests identify that
+license with the SPDX identifier `BUSL-1.1`. The NeuronEdge Enclave runtime is a
 separate work, licensed Apache-2.0, and lives at:
 
     https://github.com/Mindpool-Labs/ne-enclave
@@ -36,6 +37,8 @@ be imported into either work.
 
 Third-party software
 
-This work does not yet consume third-party dependencies. As dependencies land,
-their attributions and license texts are recorded here, and a full dependency
-manifest is generated at build time by the CI license check.
+This work consumes third-party Rust crates and pinned Apache-2.0 runtime crates.
+`Cargo.lock` is the resolved dependency inventory. CI uses `cargo-deny` to
+enforce the allowed license and source policy. Upstream copyright notices and
+license texts remain authoritative for each dependency and its source
+distribution; this file does not replace them.

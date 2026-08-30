@@ -1,7 +1,7 @@
 //! Attestation policy engine for the NeuronEdge Enclave control plane.
 //!
 //! This crate owns the *authoritative* evaluation of attestation evidence
-//! against operator-defined policy (ARCH §18.6). The runtime performs a
+//! against operator-defined policy. The runtime performs a
 //! fail-fast local check for latency and UX; this crate is the security
 //! boundary, and a disagreement between the two is resolved in favour of this
 //! one.
@@ -31,12 +31,10 @@ pub use ne_seal::types::{SealingPolicy, SealingTrustAnchor};
 ///
 /// The three variants exist so a caller can tell a *decision* from a *fault*.
 /// [`Self::Denied`] always carries a [`FailReason`]; there is no way to
-/// express "denied, reason unknown". That is deliberate — the reference
-/// TypeScript implementation could return a false verdict with no reason, and
-/// its HTTP layer then reported the denial as a 500, conflating "your evidence
-/// was rejected" with "the control plane is broken". Making the reason
-/// non-optional removes that state from the type system rather than relying on
-/// a convention.
+/// express "denied, reason unknown". That keeps a rejected attestation
+/// distinct from a control-plane failure. Making the reason non-optional
+/// removes the ambiguous state from the type system rather than relying on a
+/// convention.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GateError {
@@ -249,8 +247,7 @@ mod tests {
         assert!(matches!(err, GateError::MalformedPolicy(_)), "{err:?}");
     }
 
-    /// A real rejection is a denial, and it always carries a reason — the
-    /// state the reference implementation could reach without one.
+    /// A real rejection is a denial, and it always carries a reason.
     #[test]
     fn a_rejected_evidence_is_denied_with_a_reason() {
         let attacker = SigningKey::from_bytes(&[8u8; 32]);
@@ -369,7 +366,7 @@ mod tests {
     }
 
     /// Stale evidence fails the freshness bound. The control plane owns this
-    /// parameter (ARCH §18.6 `freshness_max_seconds`), so it is worth pinning
+    /// freshness parameter, so it is worth pinning
     /// that the runtime enforces what we pass.
     #[test]
     fn stale_evidence_is_rejected() {

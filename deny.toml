@@ -1,6 +1,6 @@
 # cargo-deny configuration (schema v2).
 #
-# Enforces the license boundary from STANDARDS §8 and PRD §9.3. Note the
+# Enforces the runtime-to-control-plane license boundary. Note the
 # asymmetry: this tree is BSL-1.1, but its *dependencies* must still be
 # permissive. Copyleft in a dependency would propagate obligations that
 # conflict with both the BSL terms and the eventual Apache-2.0 conversion at
@@ -59,7 +59,6 @@ allow = [
     "CC0-1.0",
     "0BSD",
     "Unlicense",
-    "MPL-2.0",
     "CDLA-Permissive-2.0",
 ]
 

@@ -1,6 +1,6 @@
 [package]
 name = "cp-kms"
-description = "Key management with pluggable backends — sealed-snapshot DEK wrap and attestation-gated release (ARCH §18.7)."
+description = "Key management for sealed-snapshot DEK wrap and attestation-gated release."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,19 +14,29 @@ ne-seal = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 # The trait is async; its tests need an executor.
 tokio = { workspace = true }
+axum = { workspace = true }
+tempfile = { workspace = true }
+futures-util = "0.3"
 # Needed only to construct a `SealingPolicy.accept_provider_types` in tests;
 # ne-seal re-exports the type it stores but not the enum consumers need to
 # build one, so tests name the crate themselves (same pattern as
 # crates/cp-attestation).
 ne-attestation = { workspace = true }
-# Golden-vector parity test against the TypeScript Worker's independent
-# `policy_canonical_bytes`/`policy_hash` implementation.
+# Golden-vector test for the public `policy_canonical_bytes` and `policy_hash`
+# protocol invariants.
 base64 = { workspace = true }
 hex = { workspace = true }
+rcgen = { workspace = true }
 
 [lints]
 workspace = true
