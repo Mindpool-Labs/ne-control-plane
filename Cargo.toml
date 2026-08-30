@@ -13,6 +13,7 @@ members = [
   "crates/cp-api",
   "crates/cp-attestation",
   "crates/cp-kms",
+  "crates/cp-postgres",
 ]
 
 [workspace.package]
@@ -77,6 +78,7 @@ rand = "0.8"
 # Audit chain verification (runner-signed events, Merkle continuity).
 ed25519-dalek = "2"
 sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }
 base64 = "0.22"
 hex = "0.4"
 ulid = "1"
