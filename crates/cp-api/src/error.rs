@@ -14,11 +14,9 @@
 //!   used for a denial, because that would present a security decision to the
 //!   operator as an outage.
 //!
-//! The reverse error is the one that matters: reporting a denial as a 500. The
-//! reference TypeScript implementation did this whenever its gate returned a
-//! false verdict without a reason string, so a rejected attestation looked
-//! like a broken control plane. [`cp_attestation::GateError::Denied`] carries
-//! a non-optional reason, so that state cannot be constructed here.
+//! Reporting a denial as a 500 would make a rejected attestation look like a
+//! broken control plane. [`cp_attestation::GateError::Denied`] carries a
+//! non-optional reason, so that state cannot be constructed here.
 //!
 //! # Wrap and unwrap fail differently on purpose
 //!
@@ -28,8 +26,8 @@
 //!
 //! A failed **unwrap** is a 403. The caller supplied a ciphertext, a nonce, and
 //! a binding context, and authentication over them failed. That is a decision
-//! about caller-supplied material, not an outage. This asymmetry was present
-//! in the reference implementation and is preserved deliberately.
+//! about caller-supplied material, not an outage. The API preserves this
+//! distinction deliberately.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -82,6 +80,11 @@ pub enum ApiError {
     /// logged, never returned, so an internal string cannot reach the wire.
     #[error("{0}")]
     Internal(String),
+
+    /// A dependency required to make a safe release decision is unavailable.
+    /// 503. The detail is logged only in redacted form.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 impl ApiError {
@@ -93,6 +96,7 @@ impl ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Denied(_) => StatusCode::FORBIDDEN,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -105,14 +109,23 @@ impl ApiError {
             Self::BadRequest(m) | Self::Denied(m) => m.clone(),
             Self::Unauthorized => "unauthorized".to_owned(),
             Self::Internal(_) => "internal error".to_owned(),
+            Self::Unavailable(_) => "service unavailable".to_owned(),
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let Self::Internal(detail) = &self {
-            tracing::error!(detail = %detail, "key-release request failed internally");
+        match &self {
+            Self::Internal(detail) => tracing::error!(
+                detail = %sanitized_log_detail(detail),
+                "key-release request failed internally"
+            ),
+            Self::Unavailable(detail) => tracing::warn!(
+                detail = %sanitized_log_detail(detail),
+                "key-release dependency unavailable"
+            ),
+            Self::BadRequest(_) | Self::Unauthorized | Self::Denied(_) => {}
         }
         (
             self.status(),
@@ -122,6 +135,14 @@ impl IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+/// Replace dependency diagnostics with a bounded, content-free record before
+/// logging. Backend strings can contain endpoint URLs, credentials, or
+/// attacker-controlled response text, so even an internal log must not carry
+/// them verbatim.
+fn sanitized_log_detail(detail: &str) -> String {
+    format!("detail redacted ({} bytes)", detail.len())
 }
 
 impl From<GateError> for ApiError {
@@ -151,6 +172,10 @@ impl From<KmsError> for ApiError {
             KmsError::InvalidWrapNonce { got } => {
                 Self::BadRequest(format!("wrap_nonce_b64 must decode to 12 bytes, got {got}"))
             }
+            KmsError::InvalidEnvelopeKind => {
+                Self::Internal("kms backend received an unsupported envelope kind".to_owned())
+            }
+            KmsError::Unavailable(m) => Self::Unavailable(format!("kms dependency: {m}")),
             KmsError::Backend(m) => Self::Internal(format!("kms backend: {m}")),
             // `KmsError` is `#[non_exhaustive]`; a future variant is a fault
             // until it is classified deliberately. Failing closed to 500 is
@@ -166,7 +191,9 @@ impl From<NonceStoreError> for ApiError {
     /// Mapping this to anything that lets the request continue would disable
     /// replay protection precisely when the store is unhealthy.
     fn from(e: NonceStoreError) -> Self {
-        Self::Internal(format!("nonce store: {e}"))
+        match e {
+            NonceStoreError::Unavailable(m) => Self::Unavailable(format!("nonce store: {m}")),
+        }
     }
 }
 
@@ -175,6 +202,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::ApiError;
+    use crate::replay::NonceStoreError;
     use axum::http::StatusCode;
     use cp_attestation::{FailReason, GateError};
     use cp_kms::KmsError;
@@ -219,6 +247,50 @@ mod tests {
             ApiError::from(KmsError::InvalidBinding("bad id")).status(),
             StatusCode::BAD_REQUEST
         );
+        assert_eq!(
+            ApiError::from(KmsError::Unavailable("vault timeout".to_owned())).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// Dependency availability is a fail-closed 503. The client only sees a
+    /// fixed reason, never a backend's diagnostic text.
+    #[tokio::test]
+    async fn unavailable_dependency_detail_is_not_sent_to_the_client() {
+        use axum::response::IntoResponse as _;
+        use http_body_util::BodyExt as _;
+
+        let err = ApiError::from(KmsError::Unavailable(
+            "vault at https://kms.internal timed out".to_owned(),
+        ));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+
+        assert!(
+            !body.contains("kms.internal"),
+            "detail reached the wire: {body}"
+        );
+        assert_eq!(body, r#"{"reason":"service unavailable"}"#);
+    }
+
+    /// The nonce store guards replay, so any unavailable result must stop the
+    /// release path with the same fixed 503 response.
+    #[tokio::test]
+    async fn unavailable_nonce_store_is_a_fixed_503_response() {
+        use axum::response::IntoResponse as _;
+        use http_body_util::BodyExt as _;
+
+        let resp = ApiError::from(NonceStoreError::Unavailable(
+            "redis://nonce-store.internal unavailable".to_owned(),
+        ))
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.as_ref(), br#"{"reason":"service unavailable"}"#);
     }
 
     /// An internal fault never leaks its detail to the caller.

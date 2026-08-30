@@ -1,9 +1,4 @@
-# CI for the NeuronEdge Enclave control plane.
-#
-# Mirrors the runtime's gates (fmt, clippy -D warnings, test, cargo-deny) so
-# both trees are held to the same bar. The toolchain is passed explicitly to
-# match rust-toolchain.toml — `@stable` without a `toolchain:` input installs
-# components against the wrong toolchain and the pin then wins at build time.
+# CI gates for the NeuronEdge Enclave control plane.
 name: CI
 
 on:
@@ -25,18 +20,28 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  public-boundary:
+    name: public information boundary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Reject private strategy references
+        run: sh scripts/check-public-boundary.sh
+
   license-check:
     name: license check (cargo-deny)
+    needs: [public-boundary]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       # Reads Cargo.lock metadata only — no compilation, so the pinned
-      # toolchain is moot for this job. Enforces the STANDARDS §8 boundary:
-      # no copyleft dependency may enter this tree.
+      # toolchain is moot for this job. No disallowed copyleft dependency may
+      # enter this tree.
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   lint:
     name: fmt + clippy
+    needs: [public-boundary]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -48,10 +53,11 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   test:
     name: cargo test --workspace
+    needs: [public-boundary, lint]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -59,5 +65,106 @@ jobs:
         with:
           toolchain: "1.95.0"
       - uses: Swatinem/rust-cache@v2
-      - name: cargo test
-        run: cargo test --workspace --all-targets
+      - name: Run full workspace tests with PostgreSQL
+        run: |
+          set -eu
+          postgres_password=$(openssl rand -hex 32)
+          postgres_password_file=$(mktemp)
+          postgres_name="cp-postgres-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf '::add-mask::%s\n' "$postgres_password"
+          chmod 600 "$postgres_password_file"
+          printf '%s' "$postgres_password" > "$postgres_password_file"
+          cleanup() {
+            docker rm --force "$postgres_name" >/dev/null 2>&1 || true
+            rm -f "$postgres_password_file"
+          }
+          trap cleanup EXIT HUP INT TERM
+          docker run --detach --rm --name "$postgres_name" \
+            -e POSTGRES_DB=cp_integration \
+            -e POSTGRES_USER=cp_integration \
+            -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres-password \
+            -p 127.0.0.1::5432 \
+            --mount type=bind,source="$postgres_password_file",target=/run/secrets/postgres-password,readonly \
+            postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 >/dev/null
+          attempt=1
+          while [ "$attempt" -le 30 ]; do
+            if docker exec "$postgres_name" pg_isready -U cp_integration -d cp_integration >/dev/null; then
+              break
+            fi
+            sleep 1
+            attempt=$((attempt + 1))
+          done
+          docker exec "$postgres_name" pg_isready -U cp_integration -d cp_integration >/dev/null
+          postgres_address=$(docker port "$postgres_name" 5432)
+          case "$postgres_address" in
+            127.0.0.1:*) ;;
+            *) exit 1 ;;
+          esac
+          TEST_DATABASE_URL="postgresql://cp_integration:${postgres_password}@${postgres_address}/cp_integration?sslmode=disable"
+          printf '::add-mask::%s\n' "$TEST_DATABASE_URL"
+          TEST_DATABASE_URL="$TEST_DATABASE_URL" cargo test --workspace --all-targets --all-features
+
+  integration:
+    name: live PostgreSQL + OpenBao integration
+    needs: [public-boundary, test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live integration proof
+        run: sh scripts/test-integration.sh
+
+  image:
+    name: OCI image and content checks
+    needs: [public-boundary, license-check, lint, test, integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build production image
+        run: docker build --tag ne-control-plane:test .
+      - name: Verify production entrypoint
+        run: docker run --rm ne-control-plane:test --help
+      - name: Verify image configuration
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' ne-control-plane:test)" = "65532:65532"
+          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' ne-control-plane:test)" = '["/usr/local/bin/cp-server"]'
+      - name: Verify image content
+        run: |
+          docker run --rm --entrypoint /bin/sh ne-control-plane:test -c '
+            test -x /usr/local/bin/cp-server
+            test ! -e /usr/bin/bao
+            test ! -e /usr/bin/vault
+            test ! -e /usr/bin/postgres
+            test ! -e /app
+            test ! -e /build
+            test ! -e /config
+            test ! -e /run/secrets
+            test ! -e /src
+            test ! -e /workspace
+          '
+
+  secret-scan:
+    name: full-history secret scan
+    needs: [public-boundary]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      - name: Scan every commit reachable from HEAD
+        run: |
+          docker run --rm \
+            --mount type=bind,source="$GITHUB_WORKSPACE",target=/repo,readonly \
+            --workdir /repo \
+            --entrypoint /bin/sh \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            -c 'set -eu
+              test "$(git rev-list --count HEAD)" -gt 0
+              exec gitleaks git --log-opts=HEAD --redact=100 --no-banner'

@@ -1,13 +1,11 @@
 # NeuronEdge Enclave control plane — Cargo workspace.
 #
-# BSL-1.1 with a four-year Apache-2.0 conversion (PRD §9.2, STANDARDS §8). The
-# Apache-2.0 runtime lives in a separate repository. Dependencies flow
+# Business Source License 1.1 with an Apache-2.0 change license. The Apache-2.0
+# runtime lives in a separate repository. Dependencies flow
 # Apache → BSL only; nothing here may be imported by the runtime.
 #
-# Crate inventory follows ARCH §18.1. Crates are added to `members` as they are
-# built rather than pre-created empty: cp-runner-svc, cp-audit, cp-policy,
-# cp-evidence, and cp-cli are specified but not yet started. cp-ui is a web
-# frontend and is not a Cargo member.
+# Crates are added to `members` only when implementation starts; the workspace
+# does not pre-create empty service crates.
 
 [workspace]
 resolver = "3"
@@ -15,6 +13,8 @@ members = [
   "crates/cp-api",
   "crates/cp-attestation",
   "crates/cp-kms",
+  "crates/cp-postgres",
+  "crates/cp-server",
 ]
 
 [workspace.package]
@@ -31,14 +31,14 @@ publish = false
 # This is the permitted direction and the reason the control plane is Rust: the
 # audited `verify_against_policy` is linked directly rather than reached through
 # a vendored WASM artifact. Pin by rev; bump deliberately.
-ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "6e4e03910b76586e47279d1c16c73b2d0bd625cd" }
+ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "eeed30b4cecf672ea02961de567ea63d6b749a63" }
 
 # Sealed-snapshot DEK wrap/unwrap (AES-256-GCM + AAD binding to snapshot_id /
 # manifest hash / policy hash). `default-features = false` is load-bearing:
 # ne-seal's default `orchestration` feature pulls in tokio+reqwest for its
 # HTTP *client* path, which the control plane (the server) does not need —
 # only the ungated `kek` and `types` modules are consumed here.
-ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "6e4e03910b76586e47279d1c16c73b2d0bd625cd", default-features = false }
+ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "eeed30b4cecf672ea02961de567ea63d6b749a63", default-features = false }
 
 # Async runtime.
 tokio = { version = "1.43", features = ["full"] }
@@ -51,15 +51,19 @@ async-trait = "0.1"
 
 # HTTP server.
 axum = "0.8"
-tower = "0.5"
+tower = { version = "0.5", features = ["limit"] }
 tower-http = { version = "0.6", features = ["trace", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "http1", "http2", "tokio", "service", "server-graceful"] }
 
 # Serialization.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Errors. thiserror for library crates; anyhow only at binary entry points
-# (STANDARDS §2.1).
+# Errors. thiserror for library crates; anyhow only at binary entry points.
 thiserror = "1"
 anyhow = "1"
 
@@ -78,12 +82,14 @@ rand = "0.8"
 # Audit chain verification (runner-signed events, Merkle continuity).
 ed25519-dalek = "2"
 sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }
 base64 = "0.22"
 hex = "0.4"
 ulid = "1"
 
 # Test-only.
 tempfile = "3"
+rcgen = "0.13"
 
 [workspace.lints.rust]
 # The control plane is the verifier in the attestation relationship and holds
@@ -102,7 +108,7 @@ unused_must_use = "deny"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
-# STANDARDS §2.1 — no unwrap/expect outside tests and startup.
+# No unwrap/expect outside tests and startup.
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"

@@ -6,8 +6,8 @@
 //!
 //! # Two fields named "nonce" mean different things
 //!
-//! `wrap_nonce_b64` is the AES-GCM nonce that wrapped the DEK. It is 12 bytes
-//! and it is not secret.
+//! `wrap_nonce_b64` is either the 12-byte AES-GCM nonce that wrapped the DEK,
+//! or empty for an opaque KMS envelope. It is not secret.
 //!
 //! `nonce_b64` is the attestation challenge nonce. It is 16..=64 bytes and it
 //! is what anti-replay is enforced on.
@@ -16,15 +16,16 @@
 //! vary freely per request while replaying the same evidence. They are parsed
 //! by separate functions into separate types for that reason.
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::{Extension, Json};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use cp_attestation::{Evidence, Nonce, SealingPolicy};
 use cp_kms::{BindingContext, WrappedDek};
 use zeroize::Zeroizing;
 
+use crate::auth::{ClientPrincipal, authenticate_request};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -37,8 +38,8 @@ pub const MIN_FRESHNESS_SECONDS: u64 = 30;
 
 /// Longest attestation freshness window the control plane will honour.
 ///
-/// The reference implementation took this from the caller with no bound, so a
-/// policy could keep one piece of evidence valid indefinitely.
+/// Policies outside the bounded range are rejected so evidence cannot remain
+/// valid indefinitely.
 pub const MAX_FRESHNESS_SECONDS: u64 = 24 * 60 * 60;
 
 /// The instant a spent nonce's record may be dropped.
@@ -50,13 +51,9 @@ pub const MAX_FRESHNESS_SECONDS: u64 = 24 * 60 * 60;
 /// **symmetric**, so it spans `issued_at - F ..= issued_at + F` — width `2F`,
 /// not `F`.
 ///
-/// An earlier version of this function returned a *duration* which the store
-/// added to the claim instant. Whenever the first claim landed before
-/// `issued_at` — precisely the negative clock skew the symmetric check exists
-/// to tolerate, and the normal case for a restored VM whose guest clock runs
-/// ahead — the record expired at `claim + F` while the evidence stayed
-/// acceptable until `issued_at + F`. The gap was a replay window up to `F`
-/// seconds wide, and the runtime stamps `issued_at` itself.
+/// A claim can land before `issued_at` when negative clock skew is tolerated.
+/// Retention based on the claim instant would then expire before the evidence
+/// becomes unacceptable and open a replay window.
 ///
 /// The last instant the evidence can be accepted is `issued_at + F`, so that
 /// is exactly how long the record must live. Returning an absolute instant
@@ -119,7 +116,7 @@ impl std::fmt::Debug for WrapDekRequest {
 pub struct WrapDekResponse {
     /// Base64 of the AES-256-GCM ciphertext.
     pub wrapped_dek_b64: String,
-    /// Base64 of the 12-byte GCM nonce.
+    /// Base64 of the 12-byte GCM nonce, or empty for an opaque KMS envelope.
     pub wrap_nonce_b64: String,
 }
 
@@ -129,7 +126,8 @@ pub struct WrapDekResponse {
 pub struct ReleaseDekRequest {
     /// Base64 of the wrapped DEK ciphertext.
     pub wrapped_dek_b64: String,
-    /// Base64 of the 12-byte **GCM wrap** nonce. Not the challenge.
+    /// Base64 of the 12-byte **GCM wrap** nonce, or empty for an opaque KMS
+    /// envelope. Not the challenge.
     pub wrap_nonce_b64: String,
     /// ULID/ID of the snapshot.
     pub snapshot_id: String,
@@ -183,9 +181,8 @@ impl serde::Serialize for ReleaseDekResponse {
 
 /// Decode base64 into exactly 32 bytes, zeroized.
 ///
-/// The reference implementation had no length check here and wrapped whatever
-/// it decoded, so a 4-byte "DEK" produced a valid-looking envelope that could
-/// never decrypt anything. `[u8; 32]` makes that unrepresentable.
+/// `[u8; 32]` rejects malformed values before they can produce an unusable
+/// envelope.
 fn decode_dek(field: &str, value: &str) -> Result<Zeroizing<[u8; 32]>, ApiError> {
     let raw = Zeroizing::new(
         B64.decode(value.as_bytes())
@@ -206,8 +203,7 @@ fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, ApiError> {
 
 /// Decode the attestation challenge nonce.
 ///
-/// `Nonce::new` enforces the 16..=64 byte bound the runtime documents. The
-/// reference implementation documented that bound and never checked it.
+/// `Nonce::new` enforces the 16..=64 byte protocol bound at the request edge.
 fn decode_challenge_nonce(value: &str) -> Result<Nonce, ApiError> {
     let bytes = decode_b64("nonce_b64", value)?;
     let len = bytes.len();
@@ -224,9 +220,10 @@ fn decode_challenge_nonce(value: &str) -> Result<Nonce, ApiError> {
 ///
 /// # Errors
 ///
-/// 400 on malformed input, 401 on a bad token, 500 if the backend fails.
+/// 400 on malformed input, 401 on bad credentials, 500 if the backend fails.
 pub async fn wrap_dek(
     State(state): State<AppState>,
+    principal: Option<Extension<ClientPrincipal>>,
     headers: HeaderMap,
     Json(body): Json<WrapDekRequest>,
 ) -> Result<Json<WrapDekResponse>, ApiError> {
@@ -244,14 +241,19 @@ pub async fn wrap_dek(
     )?;
 
     // auth
-    state.token.check(bearer(&headers))?;
+    authenticate_request(
+        &state.auth,
+        principal.as_ref().map(|p| &p.0),
+        bearer(&headers),
+    )?;
 
-    // wrap — any failure is a backend fault, so this is a 500 and never a 403
+    // wrap — a dependency failure is a 503; other backend faults are 500.
     let wrapped = state.kms.wrap(&dek, &ctx).await?;
+    let (ciphertext, nonce) = wrapped.into_wire();
 
     Ok(Json(WrapDekResponse {
-        wrapped_dek_b64: B64.encode(&wrapped.ciphertext),
-        wrap_nonce_b64: B64.encode(wrapped.nonce),
+        wrapped_dek_b64: B64.encode(ciphertext),
+        wrap_nonce_b64: B64.encode(nonce),
     }))
 }
 
@@ -272,16 +274,18 @@ pub async fn wrap_dek(
 ///
 /// # Errors
 ///
-/// 400 on malformed input, 401 on a bad token, 403 on a gate denial, a replay,
-/// or an unwrap authentication failure, 500 on an internal fault.
+/// 400 on malformed input, 401 on bad credentials, 403 on a gate denial, a replay,
+/// or an unwrap authentication failure, 503 on dependency unavailability, and
+/// 500 on another internal fault.
 pub async fn release_dek(
     State(state): State<AppState>,
+    principal: Option<Extension<ClientPrincipal>>,
     headers: HeaderMap,
     Json(body): Json<ReleaseDekRequest>,
 ) -> Result<Json<ReleaseDekResponse>, ApiError> {
     // ---- validate -------------------------------------------------------
     let challenge = decode_challenge_nonce(&body.nonce_b64)?;
-    let wrapped = WrappedDek::from_parts(
+    let wrapped = WrappedDek::from_wire(
         decode_b64("wrapped_dek_b64", &body.wrapped_dek_b64)?,
         &decode_b64("wrap_nonce_b64", &body.wrap_nonce_b64)?,
     )?;
@@ -303,7 +307,11 @@ pub async fn release_dek(
     }
 
     // ---- auth -----------------------------------------------------------
-    state.token.check(bearer(&headers))?;
+    authenticate_request(
+        &state.auth,
+        principal.as_ref().map(|p| &p.0),
+        bearer(&headers),
+    )?;
 
     // ---- attestation gate (authoritative) -------------------------------
     let now = (state.now)();
@@ -390,12 +398,9 @@ mod tests {
     /// The record must outlive the evidence at **every** claim instant the
     /// gate would accept, including instants before `issued_at`.
     ///
-    /// The previous version of this test asserted `ttl >= f` against a
-    /// claim-anchored duration. That is the one-sided invariant, and it held
-    /// while the real property was false: the acceptance window is symmetric
-    /// and `2f` wide, so a claim landing before `issued_at` left a replay
-    /// window of `issued_at - claim` seconds. This version sweeps the whole
-    /// window instead of spot-checking the arithmetic.
+    /// The acceptance window is symmetric and `2f` wide. This test sweeps the
+    /// whole window, including claims before `issued_at`, instead of
+    /// spot-checking the arithmetic.
     #[test]
     fn the_record_outlives_the_evidence_at_every_acceptable_claim_instant() {
         const ISSUED_AT: i64 = 1_700_000_000;

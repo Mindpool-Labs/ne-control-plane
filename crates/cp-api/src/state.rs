@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cp_kms::KmsBackend;
 
-use crate::auth::BearerToken;
+use crate::auth::AuthMode;
 use crate::replay::NonceStore;
 
 /// Seconds since the Unix epoch. Injectable so tests can pin the attestation
@@ -14,7 +14,7 @@ pub type NowFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// State shared by the key-release handlers.
 ///
 /// `Debug` is derived, which is safe only because every field that holds a
-/// secret redacts itself: [`BearerToken`] and `cp_kms::SoftwareKmsBackend`
+/// secret redacts itself: [`AuthMode`] and `cp_kms::SoftwareKmsBackend`
 /// both hand-write `Debug`. Adding a field here that derives `Debug` over key
 /// material would put that material into any `tracing::debug!(?state)`.
 #[derive(Clone)]
@@ -23,8 +23,8 @@ pub struct AppState {
     pub kms: Arc<dyn KmsBackend>,
     /// Single-use enforcement for attestation challenge nonces.
     pub nonces: Arc<dyn NonceStore>,
-    /// The expected bearer token.
-    pub token: BearerToken,
+    /// Authentication required by this control-plane environment.
+    pub auth: AuthMode,
     /// Current time, injectable.
     pub now: NowFn,
 }
@@ -34,7 +34,7 @@ impl std::fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("kms", &self.kms)
             .field("nonces", &self.nonces)
-            .field("token", &self.token)
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
@@ -45,13 +45,13 @@ impl AppState {
     pub fn new(
         kms: Arc<dyn KmsBackend>,
         nonces: Arc<dyn NonceStore>,
-        token: BearerToken,
+        auth: AuthMode,
         now: NowFn,
     ) -> Self {
         Self {
             kms,
             nonces,
-            token,
+            auth,
             now,
         }
     }

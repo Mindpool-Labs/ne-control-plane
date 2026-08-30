@@ -9,17 +9,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use cp_api::auth::BearerToken;
-use cp_api::replay::InMemoryNonceStore;
+use cp_api::auth::{AuthMode, BearerToken, ClientPrincipal, authenticate_request};
+use cp_api::replay::{InMemoryNonceStore, NonceStore, NonceStoreError};
 use cp_api::state::AppState;
 use cp_attestation::{Evidence, SealingPolicy, SealingTrustAnchor};
-use cp_kms::SoftwareKmsBackend;
+use cp_kms::{BindingContext, KmsBackend, KmsError, SoftwareKmsBackend, WrappedDek};
 use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt as _;
 use ne_attestation::{
@@ -71,9 +73,88 @@ fn app() -> Router {
     cp_api::router(AppState::new(
         Arc::new(SoftwareKmsBackend::new(Zeroizing::new([42u8; 32]))),
         Arc::new(InMemoryNonceStore::new()),
-        BearerToken::new(TOKEN.to_owned()).unwrap(),
+        AuthMode::DevelopmentBearer(BearerToken::new(TOKEN.to_owned()).unwrap()),
         Arc::new(|| NOW),
     ))
+}
+
+fn production_app() -> Router {
+    cp_api::router(AppState::new(
+        Arc::new(SoftwareKmsBackend::new(Zeroizing::new([42u8; 32]))),
+        Arc::new(InMemoryNonceStore::new()),
+        AuthMode::MutualTls,
+        Arc::new(|| NOW),
+    ))
+}
+
+#[derive(Debug)]
+struct CountingKms {
+    inner: SoftwareKmsBackend,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl KmsBackend for CountingKms {
+    async fn wrap(
+        &self,
+        dek: &Zeroizing<[u8; 32]>,
+        ctx: &BindingContext<'_>,
+    ) -> Result<WrappedDek, KmsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.wrap(dek, ctx).await
+    }
+
+    async fn unwrap(
+        &self,
+        wrapped: &WrappedDek,
+        ctx: &BindingContext<'_>,
+    ) -> Result<Zeroizing<[u8; 32]>, KmsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.unwrap(wrapped, ctx).await
+    }
+}
+
+#[derive(Debug)]
+struct CountingNonceStore {
+    inner: InMemoryNonceStore,
+    claims: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl NonceStore for CountingNonceStore {
+    async fn claim(
+        &self,
+        nonce: &[u8],
+        expires_at: i64,
+        now: i64,
+    ) -> Result<bool, NonceStoreError> {
+        self.claims.fetch_add(1, Ordering::SeqCst);
+        self.inner.claim(nonce, expires_at, now).await
+    }
+}
+
+fn counted_production_app() -> (Router, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let kms_calls = Arc::new(AtomicUsize::new(0));
+    let nonce_claims = Arc::new(AtomicUsize::new(0));
+    let kms = CountingKms {
+        inner: SoftwareKmsBackend::new(Zeroizing::new([42u8; 32])),
+        calls: Arc::clone(&kms_calls),
+    };
+    let nonces = CountingNonceStore {
+        inner: InMemoryNonceStore::new(),
+        claims: Arc::clone(&nonce_claims),
+    };
+
+    (
+        cp_api::router(AppState::new(
+            Arc::new(kms),
+            Arc::new(nonces),
+            AuthMode::MutualTls,
+            Arc::new(|| NOW),
+        )),
+        kms_calls,
+        nonce_claims,
+    )
 }
 
 fn post(uri: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
@@ -135,6 +216,94 @@ async fn wrap(app: &Router, dek: [u8; 32]) -> (String, String) {
     )
 }
 
+/// A production request is authenticated by the TLS server's certificate
+/// identity, not by a bearer credential that a client can replay.
+#[tokio::test]
+async fn production_accepts_mtls_without_bearer() {
+    let app = production_app().layer(Extension(ClientPrincipal::from_fingerprint([7; 32])));
+
+    let (status, _) = send(
+        &app,
+        post("/v1/seal/wrap-dek", None, wrap_body([1; 32], 300)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A bearer can authenticate only development traffic; it is never a
+/// production replacement for the TLS server's certificate principal.
+#[tokio::test]
+async fn production_rejects_bearer_without_principal() {
+    let (app, kms_calls, _) = counted_production_app();
+    let (status, body) = send(
+        &app,
+        post("/v1/seal/wrap-dek", Some(TOKEN), wrap_body([1; 32], 300)),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 0);
+    assert!(!body.to_string().contains(TOKEN), "{body}");
+}
+
+/// Authentication must reject this before the invalid evidence can reach the
+/// attestation gate, and before it can touch replay protection or the KMS.
+#[tokio::test]
+async fn production_unauthorized_release_skips_attestation_replay_and_kms() {
+    let (app, kms_calls, nonce_claims) = counted_production_app();
+    let rejected_signer = SigningKey::from_bytes(&[9u8; 32]);
+    let (invalid_evidence, nonce) = evidence_with(vec![4u8; 32], &rejected_signer);
+
+    let (status, body) = send(
+        &app,
+        post(
+            "/v1/seal/release-dek",
+            Some(TOKEN),
+            release_body(
+                &B64.encode([0u8; 48]),
+                &B64.encode([0u8; 12]),
+                &invalid_evidence,
+                &nonce,
+                300,
+            ),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(nonce_claims.load(Ordering::SeqCst), 0);
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 0);
+    assert!(!body.to_string().contains(TOKEN), "{body}");
+}
+
+/// Development mode is explicit: a valid configured bearer authenticates it
+/// even without a TLS principal, and receives the fixed development identity.
+#[test]
+fn development_bearer_returns_the_fixed_development_principal() {
+    let auth = AuthMode::DevelopmentBearer(BearerToken::new(TOKEN.to_owned()).unwrap());
+    let header = format!("Bearer {TOKEN}");
+
+    let principal = authenticate_request(&auth, None, Some(&header)).unwrap();
+
+    assert_eq!(format!("{principal:?}"), "ClientPrincipal(development)");
+}
+
+/// A TLS principal must not become an alternate development credential.
+#[tokio::test]
+async fn development_rejects_a_principal_without_its_configured_bearer() {
+    let app = app().layer(Extension(ClientPrincipal::from_fingerprint([8; 32])));
+
+    for token in [None, Some("wrong-token")] {
+        let (status, _) = send(
+            &app,
+            post("/v1/seal/wrap-dek", token, wrap_body([1; 32], 300)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "token: {token:?}");
+    }
+}
+
 /// The whole point: a DEK wrapped at seal time comes back at restore time when
 /// the evidence satisfies the policy.
 #[tokio::test]
@@ -159,8 +328,7 @@ async fn wrap_then_release_round_trips_the_dek() {
     assert_eq!(got, dek);
 }
 
-/// A spent nonce is refused. This is the check the reference implementation
-/// raced on.
+/// A spent nonce is refused.
 #[tokio::test]
 async fn a_replayed_nonce_is_denied_with_403() {
     let app = app();
@@ -227,10 +395,7 @@ async fn a_gate_denial_does_not_spend_the_nonce() {
 /// Every distinct gate denial reaches the client as a 403 with a reason, and
 /// none of them is reported as an outage.
 ///
-/// Conflating a denial with a 500 was the reference implementation's sixth
-/// defect. The earlier version of this test only re-checked the untrusted-
-/// signer case already covered above, so it added nothing; this sweeps the
-/// denial kinds that are actually reachable.
+/// This test sweeps the denial kinds that are reachable at this endpoint.
 #[tokio::test]
 async fn every_gate_denial_is_a_403_with_a_reason_never_a_500() {
     let app = app();
@@ -292,7 +457,7 @@ async fn evidence_stamped_ahead_of_the_cp_clock_cannot_be_replayed() {
     let app = cp_api::router(AppState::new(
         Arc::new(SoftwareKmsBackend::new(Zeroizing::new([42u8; 32]))),
         Arc::new(InMemoryNonceStore::new()),
-        BearerToken::new(TOKEN.to_owned()).unwrap(),
+        AuthMode::DevelopmentBearer(BearerToken::new(TOKEN.to_owned()).unwrap()),
         Arc::new(|| CP_NOW.load(Ordering::SeqCst)),
     ));
 
@@ -411,7 +576,7 @@ async fn malformed_fields_are_400_not_403() {
     let ok_wrap_nonce = B64.encode([0u8; 12]);
 
     let cases: Vec<(&str, serde_json::Value)> = vec![
-        // dek_b64 that is not 32 bytes: the reference wrapped this silently.
+        // dek_b64 must contain exactly 32 bytes.
         ("short dek", {
             let mut b = wrap_body([77u8; 32], 300);
             b["dek_b64"] = B64.encode([1u8; 4]).into();
@@ -422,7 +587,7 @@ async fn malformed_fields_are_400_not_403() {
             b["dek_b64"] = "!!!not base64!!!".into();
             b
         }),
-        // freshness_seconds: 0 disabled replay protection in the reference.
+        // A zero freshness window would disable replay protection.
         ("zero freshness", wrap_body([77u8; 32], 0)),
         ("unbounded freshness", wrap_body([77u8; 32], u64::MAX)),
         // The binding fields are width-checked to keep the AAD unambiguous.
@@ -443,7 +608,8 @@ async fn malformed_fields_are_400_not_403() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "wrap case: {name}");
     }
 
-    // release-dek only: the challenge-nonce bound and the wrap-nonce width.
+    // release-dek only: the challenge-nonce bound and invalid non-empty
+    // wrap-nonce widths. An empty wrap nonce is the opaque-KMS marker.
     let release_cases: Vec<(&str, serde_json::Value)> = vec![
         ("challenge nonce too short", {
             let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
@@ -455,14 +621,24 @@ async fn malformed_fields_are_400_not_403() {
             b["nonce_b64"] = B64.encode([1u8; 65]).into();
             b
         }),
-        ("wrap nonce empty", {
+        ("wrap nonce one byte", {
             let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
-            b["wrap_nonce_b64"] = "".into();
+            b["wrap_nonce_b64"] = B64.encode([0u8; 1]).into();
             b
         }),
-        ("wrap nonce wrong width", {
+        ("wrap nonce eleven bytes", {
             let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
             b["wrap_nonce_b64"] = B64.encode([0u8; 11]).into();
+            b
+        }),
+        ("wrap nonce thirteen bytes", {
+            let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
+            b["wrap_nonce_b64"] = B64.encode([0u8; 13]).into();
+            b
+        }),
+        ("wrap nonce thirty-two bytes", {
+            let mut b = release_body(&ok_wrapped, &ok_wrap_nonce, &ev, &nonce, 300);
+            b["wrap_nonce_b64"] = B64.encode([0u8; 32]).into();
             b
         }),
     ];
@@ -471,6 +647,28 @@ async fn malformed_fields_are_400_not_403() {
         let (status, _) = send(&app, post("/v1/seal/release-dek", Some(TOKEN), body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "release case: {name}");
     }
+}
+
+/// An empty wrap nonce is the opaque-KMS wire marker, not malformed input.
+/// The software backend cannot unwrap it, so it fails as a backend fault only
+/// after request validation and policy evaluation complete.
+#[tokio::test]
+async fn opaque_kms_envelope_is_not_a_bad_request() {
+    let app = app();
+    let (ev, nonce) = evidence();
+
+    let (status, err) = send(
+        &app,
+        post(
+            "/v1/seal/release-dek",
+            Some(TOKEN),
+            release_body(&B64.encode(b"vault:v1:ciphertext"), "", &ev, &nonce, 300),
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{err}");
+    assert_eq!(err["reason"], "internal error");
 }
 
 /// The challenge nonce must be the one inside the evidence. Otherwise the gate
@@ -516,7 +714,7 @@ async fn stale_evidence_is_denied_with_a_reason() {
     let app = cp_api::router(AppState::new(
         Arc::new(SoftwareKmsBackend::new(Zeroizing::new([42u8; 32]))),
         Arc::new(InMemoryNonceStore::new()),
-        BearerToken::new(TOKEN.to_owned()).unwrap(),
+        AuthMode::DevelopmentBearer(BearerToken::new(TOKEN.to_owned()).unwrap()),
         // Far past the policy's 300-second window.
         Arc::new(|| ISSUED_AT + 100_000),
     ));
