@@ -57,6 +57,7 @@ these paths:
 | --- | --- |
 | PostgreSQL URL | `/run/secrets/database-url` |
 | Transit token | `/run/secrets/transit-token` |
+| Transit CA bundle | `/run/secrets/transit-ca.pem` |
 | API server certificate | `/run/secrets/server-cert.pem` |
 | API server private key | `/run/secrets/server-key.pem` |
 | Runner CA bundle | `/run/secrets/runner-ca.pem` |
@@ -73,6 +74,7 @@ Start the mTLS API and the separate probe listener with the same mounted files:
 cp-server serve \
   --database-url-file /run/secrets/database-url \
   --transit-token-file /run/secrets/transit-token \
+  --transit-ca-cert-file /run/secrets/transit-ca.pem \
   --transit-url https://openbao.example.internal \
   --transit-mount transit \
   --transit-key ne-snapshot-kek \

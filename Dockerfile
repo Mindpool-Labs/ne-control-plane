@@ -22,10 +22,13 @@ RUN set -eu; \
     install -d /runtime/etc/ssl/certs /runtime/usr/local/lib/cp-server; \
     install -m 0644 /etc/ssl/certs/ca-certificates.crt /runtime/etc/ssl/certs/ca-certificates.crt; \
     install -D -m 0755 target/release/cp-server /runtime/usr/local/bin/cp-server; \
-    ldd target/release/cp-server \
-      | awk '/=> \// { print $3 } /^\// { print $1 }' \
-      | sort -u \
-      | xargs -r -I '{}' cp -L '{}' /runtime/usr/local/lib/cp-server/
+    dependency_output=$(ldd target/release/cp-server); \
+    printf '%s\n' "$dependency_output" \
+      | awk '/=> \// { print $3 } /^\// { print $1 }' > /runtime/dependencies; \
+    sort -u /runtime/dependencies -o /runtime/dependencies; \
+    test -s /runtime/dependencies; \
+    xargs -r -I '{}' cp -L '{}' /runtime/usr/local/lib/cp-server/ < /runtime/dependencies; \
+    rm /runtime/dependencies
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 

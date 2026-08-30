@@ -1,7 +1,7 @@
 //! Parser and configuration conversion regression tests.
 #![allow(clippy::unwrap_used)]
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use axum::{
     body::Body,
@@ -48,6 +48,74 @@ fn listener_defaults_are_separate() {
     let cfg = full_test_cli().into_serve_config().unwrap();
     assert_eq!(cfg.api_bind, "0.0.0.0:8443".parse().unwrap());
     assert_eq!(cfg.probe_bind, "127.0.0.1:8081".parse().unwrap());
+    assert!(cfg.transit_config().unwrap().ca_cert_file.is_none());
+}
+
+/// Detects a server CLI that drops or exposes the optional custom Transit CA.
+#[test]
+fn custom_transit_ca_path_propagates_and_is_redacted() {
+    let ca_path = "/custom-transit-ca.pem";
+    let cli = Cli::try_parse_from([
+        "cp-server",
+        "serve",
+        "--database-url-file",
+        "/db",
+        "--transit-token-file",
+        "/transit-token",
+        "--transit-ca-cert-file",
+        ca_path,
+        "--transit-url",
+        "https://transit.example.test",
+        "--transit-mount",
+        "transit",
+        "--transit-key",
+        "control-plane",
+        "--tls-cert-file",
+        "/tls-cert",
+        "--tls-key-file",
+        "/tls-key",
+        "--runner-ca-file",
+        "/runner-ca",
+    ])
+    .unwrap();
+    let cfg = cli.into_serve_config().unwrap();
+    let transit = cfg.transit_config().unwrap();
+
+    assert_eq!(transit.ca_cert_file, Some(PathBuf::from(ca_path)));
+    assert!(!format!("{cfg:?}").contains(ca_path));
+}
+
+/// Detects configuration errors that disclose a custom Transit CA path.
+#[test]
+fn custom_transit_ca_path_is_redacted_from_validation_errors() {
+    let ca_path = "/custom-transit-ca.pem";
+    let err = Cli::try_parse_from([
+        "cp-server",
+        "serve",
+        "--database-url-file",
+        "/db",
+        "--transit-token-file",
+        "/transit-token",
+        "--transit-ca-cert-file",
+        ca_path,
+        "--transit-url",
+        "http://127.0.0.1:8200",
+        "--transit-mount",
+        "transit",
+        "--transit-key",
+        "control-plane",
+        "--tls-cert-file",
+        "/tls-cert",
+        "--tls-key-file",
+        "/tls-key",
+        "--runner-ca-file",
+        "/runner-ca",
+    ])
+    .unwrap()
+    .into_serve_config()
+    .unwrap_err();
+
+    assert!(!err.to_string().contains(ca_path));
 }
 
 #[test]

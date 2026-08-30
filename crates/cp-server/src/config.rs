@@ -112,6 +112,9 @@ pub struct ServeArgs {
     /// File containing the Transit bearer token.
     #[arg(long, required_unless_present = "development")]
     transit_token_file: Option<PathBuf>,
+    /// Optional PEM CA bundle used to validate the Transit TLS endpoint.
+    #[arg(long)]
+    transit_ca_cert_file: Option<PathBuf>,
     /// HTTPS URL for the Transit-compatible KMS endpoint.
     #[arg(long, required_unless_present = "development")]
     transit_url: Option<String>,
@@ -163,6 +166,7 @@ impl ServeArgs {
     fn into_config(self, development: bool) -> Result<ServeConfig> {
         let database_url_file = required_file(self.database_url_file, "database URL")?;
         let transit_token_file = required_file(self.transit_token_file, "Transit token")?;
+        let transit_ca_cert_file = self.transit_ca_cert_file.map(SecretFile::new);
         let tls_cert_file = required_file(self.tls_cert_file, "TLS certificate")?;
         let tls_key_file = required_file(self.tls_key_file, "TLS key")?;
         let runner_ca_file = required_file(self.runner_ca_file, "runner CA")?;
@@ -174,6 +178,7 @@ impl ServeArgs {
         Ok(ServeConfig {
             database_url_file,
             transit_token_file,
+            transit_ca_cert_file,
             transit_url,
             transit_mount,
             transit_key,
@@ -199,6 +204,7 @@ impl ServeArgs {
 pub struct ServeConfig {
     database_url_file: SecretFile,
     transit_token_file: SecretFile,
+    transit_ca_cert_file: Option<SecretFile>,
     transit_url: String,
     transit_mount: String,
     transit_key: String,
@@ -262,7 +268,7 @@ impl ServeConfig {
             mount: self.transit_mount.clone(),
             key_name: self.transit_key.clone(),
             token_file: self.transit_token_file.path(),
-            ca_cert_file: None,
+            ca_cert_file: self.transit_ca_cert_file.as_ref().map(SecretFile::path),
             request_timeout: self.transit_timeout,
             allow_loopback_http: self.transit_mode == TransitMode::DevelopmentLoopbackHttp,
         })

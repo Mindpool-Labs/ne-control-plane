@@ -69,23 +69,30 @@ jobs:
         run: |
           set -eu
           postgres_password=$(openssl rand -hex 32)
+          postgres_password_file=$(mktemp)
           postgres_name="cp-postgres-tests-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           printf '::add-mask::%s\n' "$postgres_password"
+          chmod 600 "$postgres_password_file"
+          printf '%s' "$postgres_password" > "$postgres_password_file"
           cleanup() {
             docker rm --force "$postgres_name" >/dev/null 2>&1 || true
+            rm -f "$postgres_password_file"
           }
           trap cleanup EXIT HUP INT TERM
           docker run --detach --rm --name "$postgres_name" \
             -e POSTGRES_DB=cp_integration \
             -e POSTGRES_USER=cp_integration \
-            -e POSTGRES_PASSWORD="$postgres_password" \
+            -e POSTGRES_PASSWORD_FILE=/run/secrets/postgres-password \
             -p 127.0.0.1::5432 \
+            --mount type=bind,source="$postgres_password_file",target=/run/secrets/postgres-password,readonly \
             postgres:16.15-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685 >/dev/null
-          for attempt in $(seq 1 30); do
+          attempt=1
+          while [ "$attempt" -le 30 ]; do
             if docker exec "$postgres_name" pg_isready -U cp_integration -d cp_integration >/dev/null; then
               break
             fi
             sleep 1
+            attempt=$((attempt + 1))
           done
           docker exec "$postgres_name" pg_isready -U cp_integration -d cp_integration >/dev/null
           postgres_address=$(docker port "$postgres_name" 5432)
@@ -118,6 +125,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Build production image
         run: docker build --tag ne-control-plane:test .
+      - name: Verify production entrypoint
+        run: docker run --rm ne-control-plane:test --help
       - name: Verify image configuration
         run: |
           test "$(docker image inspect --format '{{.Config.User}}' ne-control-plane:test)" = "65532:65532"
@@ -145,6 +154,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+      - uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+      - name: Scan every commit reachable from HEAD
+        run: |
+          docker run --rm \
+            --mount type=bind,source="$GITHUB_WORKSPACE",target=/repo,readonly \
+            --workdir /repo \
+            --entrypoint /bin/sh \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            -c 'set -eu
+              test "$(git rev-list --count HEAD)" -gt 0
+              exec gitleaks git --log-opts=HEAD --redact=100 --no-banner'
