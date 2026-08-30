@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 
 use axum::{Json, Router, http::StatusCode, routing::get};
@@ -11,24 +11,55 @@ use serde::Serialize;
 /// Aggregate dependency readiness updated by background checks.
 #[derive(Clone, Default)]
 pub struct Readiness {
-    postgres_ready: Arc<AtomicBool>,
-    transit_ready: Arc<AtomicBool>,
+    snapshot: Arc<AtomicU8>,
 }
 
 impl Readiness {
+    /// Publish one complete dependency readiness snapshot.
+    pub fn publish(&self, postgres_ready: bool, transit_ready: bool) {
+        self.snapshot
+            .store(snapshot(postgres_ready, transit_ready), Ordering::Release);
+    }
+
     /// Record the latest aggregate PostgreSQL readiness result.
     pub fn set_postgres_ready(&self, ready: bool) {
-        self.postgres_ready.store(ready, Ordering::Release);
+        self.update(|_postgres_ready, transit_ready| (ready, transit_ready));
     }
 
     /// Record the latest aggregate Transit readiness result.
     pub fn set_transit_ready(&self, ready: bool) {
-        self.transit_ready.store(ready, Ordering::Release);
+        self.update(|postgres_ready, _transit_ready| (postgres_ready, ready));
     }
 
-    fn is_ready(&self) -> bool {
-        self.postgres_ready.load(Ordering::Acquire) && self.transit_ready.load(Ordering::Acquire)
+    pub(crate) fn is_ready(&self) -> bool {
+        self.snapshot.load(Ordering::Acquire) == snapshot(true, true)
     }
+
+    fn update(&self, update: impl Fn(bool, bool) -> (bool, bool)) {
+        let mut current = self.snapshot.load(Ordering::Acquire);
+        loop {
+            let (postgres_ready, transit_ready) =
+                update(current & POSTGRES_READY != 0, current & TRANSIT_READY != 0);
+            let next = snapshot(postgres_ready, transit_ready);
+            match self.snapshot.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+const POSTGRES_READY: u8 = 1;
+const TRANSIT_READY: u8 = 2;
+
+const fn snapshot(postgres_ready: bool, transit_ready: bool) -> u8 {
+    (if postgres_ready { POSTGRES_READY } else { 0 })
+        + (if transit_ready { TRANSIT_READY } else { 0 })
 }
 
 /// Build the probe-only router.

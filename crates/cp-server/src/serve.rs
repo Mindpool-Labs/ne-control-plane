@@ -3,24 +3,30 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow};
-use axum::{Extension, Router, http::StatusCode};
+use axum::{
+    Extension, Router,
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{Next, from_fn_with_state},
+    response::{IntoResponse, Response},
+};
 use cp_api::{AppState, auth::AuthMode, replay::NonceStore};
 use cp_kms::{KmsBackend, TransitKmsBackend};
 use cp_postgres::PostgresNonceStore;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoBuilder,
+    server::graceful::{GracefulShutdown, Watcher},
     service::TowerToHyperService,
 };
 use rustls::ServerConfig;
+use sqlx::postgres::PgPoolOptions;
 use tokio::{
     net::TcpListener,
-    sync::watch,
+    sync::{Semaphore, watch},
     task::JoinSet,
     time::{sleep, timeout},
 };
-use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
-use tower_http::timeout::TimeoutLayer;
 
 use crate::{
     Readiness, ServeConfig, build_server_tls, probe_router,
@@ -41,9 +47,11 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn serve(config: ServeConfig) -> Result<()> {
     install_ring_provider()?;
     let database_url = config.database_url()?;
-    let store = PostgresNonceStore::connect(&database_url)
+    let pool = postgres_pool_options(config.database_acquire_timeout, config.database_pool_max)
+        .connect(&database_url)
         .await
         .map_err(|_| anyhow!("PostgreSQL was unavailable"))?;
+    let store = PostgresNonceStore::new(pool);
     store
         .schema_is_current()
         .await
@@ -76,14 +84,7 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
                 })
         }),
     ));
-    let app = ServiceBuilder::new()
-        .layer(ConcurrencyLimitLayer::new(config.concurrency_limit))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            config.request_timeout,
-        ))
-        .service(app);
-    let app = Router::new().fallback_service(app);
+    let app = apply_request_limits(app, config.concurrency_limit, config.request_timeout);
 
     let tls = build_server_tls(
         config.tls_certificate_file(),
@@ -98,8 +99,7 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         .map_err(|_| anyhow!("probe listener was unavailable"))?;
 
     let readiness = Readiness::default();
-    readiness.set_postgres_ready(true);
-    readiness.set_transit_ready(true);
+    readiness.publish(true, true);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let api = tokio::spawn(serve_mtls(
@@ -114,23 +114,64 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         readiness.clone(),
         wait_for_shutdown(shutdown_rx.clone()),
     ));
-    let checker = tokio::spawn(readiness_checker(
-        readiness,
-        store,
-        transit,
-        config.readiness_interval,
-        shutdown_rx,
-    ));
+    let checker = tokio::spawn(async move {
+        readiness_checker(
+            readiness,
+            store,
+            transit,
+            config.readiness_interval,
+            shutdown_rx,
+        )
+        .await;
+        Ok(())
+    });
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("shutdown signal was unavailable")?;
-    let _ = shutdown_tx.send(true);
+    supervise(shutdown_signal(), shutdown_tx, api, probes, checker).await
+}
 
-    api.await.context("API serving task failed")??;
-    probes.await.context("probe serving task failed")??;
-    checker.await.context("readiness task failed")?;
-    Ok(())
+fn postgres_pool_options(acquire_timeout: Duration, max_connections: u32) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .acquire_timeout(acquire_timeout)
+        .max_connections(max_connections)
+}
+
+fn apply_request_limits(
+    app: Router,
+    concurrency_limit: usize,
+    request_timeout: Duration,
+) -> Router {
+    app.layer(from_fn_with_state(
+        RequestLimits {
+            permits: Arc::new(Semaphore::new(concurrency_limit)),
+            request_timeout,
+        },
+        enforce_request_limits,
+    ))
+}
+
+#[derive(Clone)]
+struct RequestLimits {
+    permits: Arc<Semaphore>,
+    request_timeout: Duration,
+}
+
+async fn enforce_request_limits(
+    State(limits): State<RequestLimits>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match timeout(limits.request_timeout, async {
+        let permit = limits.permits.acquire().await.map_err(|_| ())?;
+        let response = next.run(request).await;
+        drop(permit);
+        Ok::<_, ()>(response)
+    })
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(())) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
 }
 
 /// Serve one mTLS-protected API listener until shutdown and drain connections.
@@ -154,6 +195,7 @@ where
 {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let mut connections = JoinSet::new();
+    let graceful = GracefulShutdown::new();
     tokio::pin!(shutdown);
 
     loop {
@@ -164,17 +206,18 @@ where
                 let (stream, _) = accepted.map_err(|_| anyhow!("API listener failed"))?;
                 let acceptor = acceptor.clone();
                 let app = app.clone();
+                let watcher = graceful.watcher();
                 connections.spawn(async move {
-                    serve_connection(acceptor, stream, app).await;
+                    serve_connection(acceptor, stream, app, watcher).await;
                 });
             }
         }
     }
 
-    if timeout(drain_timeout, drain_connections(&mut connections))
-        .await
-        .is_err()
-    {
+    let drain = async {
+        tokio::join!(graceful.shutdown(), drain_connections(&mut connections));
+    };
+    if timeout(drain_timeout, drain).await.is_err() {
         connections.abort_all();
         drain_connections(&mut connections).await;
     }
@@ -185,6 +228,7 @@ async fn serve_connection(
     acceptor: tokio_rustls::TlsAcceptor,
     stream: tokio::net::TcpStream,
     app: Router,
+    watcher: Watcher,
 ) {
     let Ok(Ok(stream)) = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
         return;
@@ -200,8 +244,8 @@ async fn serve_connection(
     let principal = certificate_principal(certificate);
     let service = TowerToHyperService::new(app.layer(Extension(principal)));
     let builder = AutoBuilder::new(TokioExecutor::new());
-    let _ = builder
-        .serve_connection(TokioIo::new(stream), service)
+    let _ = watcher
+        .watch(builder.serve_connection(TokioIo::new(stream), service))
         .await;
 }
 
@@ -235,8 +279,16 @@ async fn readiness_checker(
     shutdown: watch::Receiver<bool>,
 ) {
     loop {
-        readiness.set_postgres_ready(store.ping().await.is_ok());
-        readiness.set_transit_ready(transit.readiness_check().await.is_ok());
+        if !run_readiness_cycle(
+            readiness.clone(),
+            async { store.ping().await.is_ok() },
+            async { transit.readiness_check().await.is_ok() },
+            shutdown.clone(),
+        )
+        .await
+        {
+            break;
+        }
         tokio::select! {
             () = sleep(interval) => {},
             () = wait_for_shutdown(shutdown.clone()) => break,
@@ -244,8 +296,230 @@ async fn readiness_checker(
     }
 }
 
+async fn run_readiness_cycle<PostgresCheck, TransitCheck>(
+    readiness: Readiness,
+    postgres_check: PostgresCheck,
+    transit_check: TransitCheck,
+    shutdown: watch::Receiver<bool>,
+) -> bool
+where
+    PostgresCheck: Future<Output = bool>,
+    TransitCheck: Future<Output = bool>,
+{
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown) => false,
+        (postgres_ready, transit_ready) = async { tokio::join!(postgres_check, transit_check) } => {
+            readiness.publish(postgres_ready, transit_ready);
+            true
+        }
+    }
+}
+
+async fn shutdown_signal() -> Result<()> {
+    tokio::signal::ctrl_c()
+        .await
+        .context("shutdown signal was unavailable")
+}
+
+async fn supervise<Signal>(
+    signal: Signal,
+    shutdown_tx: watch::Sender<bool>,
+    mut api: tokio::task::JoinHandle<Result<()>>,
+    mut probes: tokio::task::JoinHandle<Result<()>>,
+    mut checker: tokio::task::JoinHandle<Result<()>>,
+) -> Result<()>
+where
+    Signal: Future<Output = Result<()>>,
+{
+    enum Trigger {
+        Signal,
+        Api,
+        Probes,
+        Checker,
+    }
+
+    let (trigger, primary_result) = tokio::select! {
+        signal_result = signal => {
+            (Trigger::Signal, signal_result)
+        }
+        result = &mut api => {
+            (Trigger::Api, task_completion("API serving", result))
+        }
+        result = &mut probes => {
+            (Trigger::Probes, task_completion("probe serving", result))
+        }
+        result = &mut checker => {
+            (Trigger::Checker, task_completion("readiness", result))
+        }
+    };
+
+    let _ = shutdown_tx.send(true);
+    let drain_result = match trigger {
+        Trigger::Signal => {
+            let api_result = await_task("API serving", api).await;
+            let probes_result = await_task("probe serving", probes).await;
+            let checker_result = await_task("readiness", checker).await;
+            api_result.and(probes_result).and(checker_result)
+        }
+        Trigger::Api => {
+            let probes_result = await_task("probe serving", probes).await;
+            let checker_result = await_task("readiness", checker).await;
+            probes_result.and(checker_result)
+        }
+        Trigger::Probes => {
+            let api_result = await_task("API serving", api).await;
+            let checker_result = await_task("readiness", checker).await;
+            api_result.and(checker_result)
+        }
+        Trigger::Checker => {
+            let api_result = await_task("API serving", api).await;
+            let probes_result = await_task("probe serving", probes).await;
+            api_result.and(probes_result)
+        }
+    };
+    match primary_result {
+        Ok(()) => drain_result,
+        Err(error) => Err(error),
+    }
+}
+
+fn task_completion(
+    task: &str,
+    result: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match result {
+        Ok(Ok(())) => Err(anyhow!("{task} task exited unexpectedly")),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(anyhow!("{task} task failed")),
+    }
+}
+
+async fn await_task(task: &str, handle: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+    handle.await.map_err(|_| anyhow!("{task} task failed"))?
+}
+
 async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
     if !*shutdown.borrow() {
         let _ = shutdown.changed().await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::{future::pending, sync::Arc, time::Duration};
+
+    use anyhow::anyhow;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode},
+        routing::get,
+    };
+    use tokio::{
+        sync::{Notify, watch},
+        time::timeout,
+    };
+    use tower::ServiceExt as _;
+
+    use super::{apply_request_limits, postgres_pool_options, run_readiness_cycle, supervise};
+    use crate::Readiness;
+
+    #[tokio::test]
+    async fn outer_timeout_covers_concurrency_admission() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let app = apply_request_limits(
+            Router::new().route(
+                "/",
+                get({
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    move || {
+                        let started = Arc::clone(&started);
+                        let release = Arc::clone(&release);
+                        async move {
+                            started.notify_one();
+                            release.notified().await;
+                            "complete"
+                        }
+                    }
+                }),
+            ),
+            1,
+            Duration::from_millis(60),
+        );
+        let first = tokio::spawn(app.clone().oneshot(Request::new(Body::empty())));
+        started.notified().await;
+
+        let queued = timeout(
+            Duration::from_millis(90),
+            app.oneshot(Request::new(Body::empty())),
+        )
+        .await
+        .expect("queued request must complete by the outer deadline")
+        .expect("router must remain infallible");
+        assert_eq!(queued.status(), StatusCode::REQUEST_TIMEOUT);
+
+        release.notify_one();
+        first
+            .await
+            .expect("first task must not panic")
+            .expect("router must remain infallible");
+    }
+
+    #[test]
+    fn postgres_pool_options_match_serve_configuration() {
+        let options = postgres_pool_options(Duration::from_secs(2), 16);
+        assert_eq!(options.get_acquire_timeout(), Duration::from_secs(2));
+        assert_eq!(options.get_max_connections(), 16);
+    }
+
+    #[tokio::test]
+    async fn child_failure_triggers_shared_shutdown_and_is_returned() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let observer = shutdown_rx.clone();
+        let api = tokio::spawn(async { Err(anyhow!("API listener failed")) });
+        let probes = tokio::spawn({
+            let shutdown = shutdown_rx.clone();
+            async move {
+                super::wait_for_shutdown(shutdown).await;
+                Ok(())
+            }
+        });
+        let checker = tokio::spawn(async move {
+            super::wait_for_shutdown(shutdown_rx).await;
+            Ok(())
+        });
+
+        let error = supervise(pending(), shutdown_tx, api, probes, checker)
+            .await
+            .expect_err("an API task failure must fail supervision");
+        assert!(error.to_string().contains("API listener failed"));
+        assert!(*observer.borrow());
+    }
+
+    #[tokio::test]
+    async fn readiness_cycle_publishes_one_aggregate_and_can_cancel() {
+        let readiness = Readiness::default();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        assert!(
+            run_readiness_cycle(
+                readiness.clone(),
+                async { true },
+                async { false },
+                shutdown_rx
+            )
+            .await
+        );
+        assert!(!readiness.is_ready());
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        shutdown_tx.send(true).expect("watch receiver must exist");
+        assert!(
+            !run_readiness_cycle(readiness, pending::<bool>(), pending::<bool>(), shutdown_rx,)
+                .await
+        );
     }
 }

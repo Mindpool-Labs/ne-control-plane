@@ -27,6 +27,7 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
     sync::{Notify, oneshot},
+    time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -354,6 +355,82 @@ async fn shutdown_drains_an_in_flight_request() -> Result<()> {
     assert!(!server.is_finished());
     release.notify_one();
     assert!(client.await??.starts_with("HTTP/1.1 200"));
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_connection_cannot_start_a_new_request_after_shutdown() -> Result<()> {
+    let certificates = TestCertificates::new()?;
+    let started = Arc::new(Notify::new());
+    let entries = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/",
+        get({
+            let started = Arc::clone(&started);
+            let entries = Arc::clone(&entries);
+            move || {
+                let started = Arc::clone(&started);
+                let entries = Arc::clone(&entries);
+                async move {
+                    entries.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    "complete"
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn({
+        let tls = certificates.server_tls()?;
+        async move {
+            serve_mtls(
+                listener,
+                tls,
+                app,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Duration::from_secs(1),
+            )
+            .await
+        }
+    });
+
+    let mut stream = tls_connect(
+        address,
+        certificates.client_config(&certificates.valid_client),
+    )
+    .await?;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    started.notified().await;
+    shutdown_tx.send(()).unwrap();
+
+    let mut response = String::new();
+    timeout(
+        Duration::from_millis(100),
+        stream.read_to_string(&mut response),
+    )
+    .await
+    .expect("graceful shutdown must close the retained connection")?;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    let mut second_response = String::new();
+    timeout(
+        Duration::from_millis(100),
+        stream.read_to_string(&mut second_response),
+    )
+    .await
+    .expect("closed connection must not wait for a second response")?;
+    assert!(second_response.is_empty());
+    assert_eq!(entries.load(Ordering::SeqCst), 1);
     server.await??;
     Ok(())
 }
