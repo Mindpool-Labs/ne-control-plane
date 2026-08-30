@@ -5,14 +5,11 @@
 //! again while it is still inside its freshness window. The store below is
 //! what makes a nonce single-use.
 //!
-//! # The atomicity requirement is the whole point
+//! # Atomicity requirement
 //!
-//! The reference TypeScript implementation ran this as a `get` followed by a
-//! `put` against an eventually-consistent key-value store, and documented the
-//! resulting race as known. Two concurrent releases carrying the same evidence
-//! both read "absent" and both proceed. [`NonceStore::claim`] is therefore
-//! specified as a single atomic operation, not as a pair. A Postgres
-//! implementation gets this for free from a unique constraint —
+//! Two concurrent releases carrying the same evidence must not both succeed.
+//! [`NonceStore::claim`] is one atomic operation, not a read followed by a
+//! write. A Postgres implementation can use a unique constraint —
 //! `INSERT ... ON CONFLICT DO NOTHING`, then test the affected row count. An
 //! implementation that cannot make the claim atomic does not satisfy this
 //! trait.
@@ -258,8 +255,7 @@ mod tests {
 
     /// Concurrent claims of one nonce produce exactly one winner.
     ///
-    /// This is the property the reference implementation's get-then-put pair
-    /// did not have.
+    /// The store must preserve this atomicity property under contention.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_claims_of_one_nonce_yield_exactly_one_winner() {
         use std::sync::Arc;

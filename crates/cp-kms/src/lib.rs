@@ -7,24 +7,18 @@
 //! Backends are pluggable. Only the internal software backend for evaluation is
 //! implemented. Production KMS and HSM backends are not implemented.
 //!
-//! A prior TypeScript implementation of this contract (`SoftwareKmsBackend`
-//! and `AwsKmsBackend`) established the wire format and the
-//! anti-replay design. It is a specification reference, not a dependency; note
-//! that its AWS path was mock-tested only and never exercised against a live
-//! KMS account.
-//!
 //! Only the pluggable key-operation abstraction and the software backend are
-//! implemented so far. HTTP, routing,
-//! auth, and the nonce/anti-replay cache are `cp-api`'s job.
+//! implemented so far. HTTP, routing, auth, and the nonce/anti-replay cache
+//! are `cp-api`'s job. Production KMS and HSM backends are not implemented.
 //!
-//! Cryptography is **not** reimplemented here. The audited `ne-seal` crate
-//! from the Apache-2.0 runtime defines the AES-256-GCM wrap/unwrap and the
+//! Cryptography is **not** reimplemented here. The `ne-seal` crate from the
+//! Apache-2.0 runtime defines the AES-256-GCM wrap/unwrap and the
 //! AAD binding (`snapshot_id` + manifest hash + policy hash) and is called
 //! verbatim — see [`SoftwareKmsBackend`]. This crate contributes backend
 //! selection, input validation, and secret hygiene at the Rust-type level; it
 //! contributes no independent cipher or associated-data construction, since
 //! any divergence from the runtime's construction would be a
-//! wire-compatibility bug and a security defect.
+//! wire-compatibility bug and a security failure.
 //!
 //! # Deployment constraint: do not fork after first use
 //!
@@ -190,8 +184,7 @@ impl WrappedDek {
 ///
 /// The variants exist to keep three outcomes apart that a single transparent
 /// wrapper would collapse: a malformed request (400), a denied unwrap (403),
-/// and a broken backend (500). Conflating the last two is the defect the
-/// reference TypeScript implementation shipped.
+/// and a broken backend (500). The API must preserve these distinct outcomes.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum KmsError {
@@ -636,21 +629,17 @@ mod tests {
         );
     }
 
-    /// Cross-implementation parity for the **Software** trust anchor only.
+    /// Public canonical-policy test vector for the **Software** trust anchor.
     ///
-    /// This pins `ne-seal`'s canonical form against a string this test builds
-    /// itself. No TypeScript executes, so it detects a change in `ne-seal` —
-    /// not drift in the Worker. Read it as a change-detector for the Rust
-    /// side, not as proof of parity.
+    /// This pins `ne-seal`'s canonical form against an independently built
+    /// protocol vector.
     ///
     /// The expected base64 is derived from the raw signer bytes rather than
     /// pasted, so a wrong reconstruction of it can't make this test pass by
     /// construction.
     ///
-    /// See [`sev_snp_policy_canonical_form_diverges_from_the_typescript_port`]
-    /// for the shape where the two implementations provably disagree.
     #[test]
-    fn software_policy_canonical_bytes_matches_typescript_worker_golden_vector() {
+    fn software_policy_canonical_bytes_matches_protocol_test_vector() {
         use base64::Engine as _;
 
         let signer = [0x09u8; 32];
@@ -678,31 +667,12 @@ mod tests {
         assert_eq!(hex::encode(ne_seal::kek::policy_hash(&p)), expected_hash);
     }
 
-    /// Records the known, unfixed divergence between the Rust and TypeScript
-    /// policy canonicalisations for `SevSnp` anchors.
-    ///
-    /// `SealingTrustAnchor::SevSnp` carries `min_tcb: u64` and
-    /// `guest_policy: u64`. `min_tcb` is compared against the raw AMD
-    /// `REPORTED_TCB` word, whose high byte is the microcode SVN, so real
-    /// values exceed 2^53. The Worker models both as `z.number()`, which is an
-    /// IEEE-754 double, and re-serialises with `JSON.stringify`. Two distinct
-    /// `u64` values 56 apart at that magnitude — 792633534417207304 and
-    /// 792633534417207360 — both render as `792633534417207300` in JS.
-    ///
-    /// Two consequences, neither fixable in this crate:
-    ///   1. A `SevSnp` snapshot sealed via one implementation cannot be
-    ///      unsealed via the other. Silent until SEV-SNP is enabled.
-    ///   2. On the Worker's AWS KMS path the TS hash *is* the policy identity
-    ///      in the encryption context, so a `min_tcb` rolled back within one
-    ///      double-ULP bucket still satisfies the binding, and the gate then
-    ///      enforces the weaker floor.
-    ///
-    /// The fix belongs in the wire type: a string-encoded `u64`, or `bigint`
-    /// on the TypeScript side. This test pins the Rust side's exact output so
-    /// the divergence is recorded rather than assumed, and so a future wire
-    /// change to `min_tcb` cannot land silently.
+    /// Canonical policy bytes must preserve exact `u64` values for `SevSnp`
+    /// anchors. `min_tcb` can exceed 2^53, so floating-point rounding is not
+    /// valid for this protocol field. This test locks the exact decimal form
+    /// and rejects a nearby rounded value.
     #[test]
-    fn sev_snp_policy_canonical_form_diverges_from_the_typescript_port() {
+    fn sev_snp_policy_canonical_bytes_preserve_exact_u64_values() {
         let p = SealingPolicy {
             accept_provider_types: vec![ProviderType::SevSnp],
             freshness_seconds: 300,
@@ -717,13 +687,12 @@ mod tests {
 
         let canonical = String::from_utf8(ne_seal::kek::policy_canonical_bytes(&p)).unwrap();
 
-        // Rust emits the exact u64.
+        // The canonical form emits the exact u64.
         assert!(
             canonical.contains("\"min_tcb\":792633534417207304"),
             "{canonical}"
         );
-        // The TypeScript port would emit this instead, for both this value
-        // and 792633534417207360.
+        // A rounded decimal representation is not valid for this field.
         assert!(
             !canonical.contains("792633534417207300"),
             "rust unexpectedly matched the JS rounding: {canonical}"

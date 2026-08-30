@@ -59,7 +59,6 @@ allow = [
     "CC0-1.0",
     "0BSD",
     "Unlicense",
-    "MPL-2.0",
     "CDLA-Permissive-2.0",
 ]
 

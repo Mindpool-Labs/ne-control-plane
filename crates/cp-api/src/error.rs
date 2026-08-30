@@ -14,11 +14,9 @@
 //!   used for a denial, because that would present a security decision to the
 //!   operator as an outage.
 //!
-//! The reverse error is the one that matters: reporting a denial as a 500. The
-//! reference TypeScript implementation did this whenever its gate returned a
-//! false verdict without a reason string, so a rejected attestation looked
-//! like a broken control plane. [`cp_attestation::GateError::Denied`] carries
-//! a non-optional reason, so that state cannot be constructed here.
+//! Reporting a denial as a 500 would make a rejected attestation look like a
+//! broken control plane. [`cp_attestation::GateError::Denied`] carries a
+//! non-optional reason, so that state cannot be constructed here.
 //!
 //! # Wrap and unwrap fail differently on purpose
 //!
@@ -28,8 +26,8 @@
 //!
 //! A failed **unwrap** is a 403. The caller supplied a ciphertext, a nonce, and
 //! a binding context, and authentication over them failed. That is a decision
-//! about caller-supplied material, not an outage. This asymmetry was present
-//! in the reference implementation and is preserved deliberately.
+//! about caller-supplied material, not an outage. The API preserves this
+//! distinction deliberately.
 
 use axum::Json;
 use axum::http::StatusCode;

@@ -37,8 +37,8 @@ pub const MIN_FRESHNESS_SECONDS: u64 = 30;
 
 /// Longest attestation freshness window the control plane will honour.
 ///
-/// The reference implementation took this from the caller with no bound, so a
-/// policy could keep one piece of evidence valid indefinitely.
+/// Policies outside the bounded range are rejected so evidence cannot remain
+/// valid indefinitely.
 pub const MAX_FRESHNESS_SECONDS: u64 = 24 * 60 * 60;
 
 /// The instant a spent nonce's record may be dropped.
@@ -50,13 +50,9 @@ pub const MAX_FRESHNESS_SECONDS: u64 = 24 * 60 * 60;
 /// **symmetric**, so it spans `issued_at - F ..= issued_at + F` — width `2F`,
 /// not `F`.
 ///
-/// An earlier version of this function returned a *duration* which the store
-/// added to the claim instant. Whenever the first claim landed before
-/// `issued_at` — precisely the negative clock skew the symmetric check exists
-/// to tolerate, and the normal case for a restored VM whose guest clock runs
-/// ahead — the record expired at `claim + F` while the evidence stayed
-/// acceptable until `issued_at + F`. The gap was a replay window up to `F`
-/// seconds wide, and the runtime stamps `issued_at` itself.
+/// A claim can land before `issued_at` when negative clock skew is tolerated.
+/// Retention based on the claim instant would then expire before the evidence
+/// becomes unacceptable and open a replay window.
 ///
 /// The last instant the evidence can be accepted is `issued_at + F`, so that
 /// is exactly how long the record must live. Returning an absolute instant
@@ -183,9 +179,8 @@ impl serde::Serialize for ReleaseDekResponse {
 
 /// Decode base64 into exactly 32 bytes, zeroized.
 ///
-/// The reference implementation had no length check here and wrapped whatever
-/// it decoded, so a 4-byte "DEK" produced a valid-looking envelope that could
-/// never decrypt anything. `[u8; 32]` makes that unrepresentable.
+/// `[u8; 32]` rejects malformed values before they can produce an unusable
+/// envelope.
 fn decode_dek(field: &str, value: &str) -> Result<Zeroizing<[u8; 32]>, ApiError> {
     let raw = Zeroizing::new(
         B64.decode(value.as_bytes())
@@ -206,8 +201,7 @@ fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, ApiError> {
 
 /// Decode the attestation challenge nonce.
 ///
-/// `Nonce::new` enforces the 16..=64 byte bound the runtime documents. The
-/// reference implementation documented that bound and never checked it.
+/// `Nonce::new` enforces the 16..=64 byte protocol bound at the request edge.
 fn decode_challenge_nonce(value: &str) -> Result<Nonce, ApiError> {
     let bytes = decode_b64("nonce_b64", value)?;
     let len = bytes.len();
@@ -390,12 +384,9 @@ mod tests {
     /// The record must outlive the evidence at **every** claim instant the
     /// gate would accept, including instants before `issued_at`.
     ///
-    /// The previous version of this test asserted `ttl >= f` against a
-    /// claim-anchored duration. That is the one-sided invariant, and it held
-    /// while the real property was false: the acceptance window is symmetric
-    /// and `2f` wide, so a claim landing before `issued_at` left a replay
-    /// window of `issued_at - claim` seconds. This version sweeps the whole
-    /// window instead of spot-checking the arithmetic.
+    /// The acceptance window is symmetric and `2f` wide. This test sweeps the
+    /// whole window, including claims before `issued_at`, instead of
+    /// spot-checking the arithmetic.
     #[test]
     fn the_record_outlives_the_evidence_at_every_acceptable_claim_instant() {
         const ISSUED_AT: i64 = 1_700_000_000;

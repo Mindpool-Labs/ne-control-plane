@@ -23,8 +23,8 @@ tokio = { workspace = true }
 # build one, so tests name the crate themselves (same pattern as
 # crates/cp-attestation).
 ne-attestation = { workspace = true }
-# Golden-vector parity test against the TypeScript Worker's independent
-# `policy_canonical_bytes`/`policy_hash` implementation.
+# Golden-vector test for the public `policy_canonical_bytes` and `policy_hash`
+# protocol invariants.
 base64 = { workspace = true }
 hex = { workspace = true }
 

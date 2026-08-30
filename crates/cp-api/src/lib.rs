@@ -18,25 +18,18 @@
 //! reached through `cp-attestation` and `cp-kms`, so the Apache→BSL dependency
 //! edge stays confined to those two manifests.
 //!
-//! # Inherited defects that are not inherited
+//! # Current security invariants
 //!
-//! A prior TypeScript implementation of this wire contract was audited and
-//! seven defects were recorded. Each is closed here, and the mechanism is
-//! documented at the point it applies:
+//! - `nonce_b64` is validated by [`seal::decode_challenge_nonce`] through
+//!   `Nonce::new`.
+//! - `dek_b64` must decode to `[u8; 32]` in [`seal::decode_dek`].
+//! - Replay retention is bounded and covers the complete freshness window.
+//! - [`replay::NonceStore::claim`] is one atomic operation.
+//! - Wrap failures are faults, while failed unwrap authentication is a denial.
+//! - [`cp_attestation::GateError::Denied`] always carries a reason.
 //!
-//! | Defect in the reference | Closed by |
-//! |---|---|
-//! | `nonce_b64` bound documented, never enforced | `seal::decode_challenge_nonce` via `Nonce::new` |
-//! | `dek_b64` unchecked, wraps garbage silently | `[u8; 32]` in `seal::decode_dek` |
-//! | Replay TTL caller-supplied and unbounded; `0` disables it | [`seal::replay_ttl_seconds`] and [`seal::validate_freshness_band`] |
-//! | Nonce cache raced on get-then-put | [`replay::NonceStore::claim`] is specified atomic |
-//! | wrap fails 500, unwrap fails 403 | preserved deliberately — see [`error`] |
-//! | Reasonless `verified:false` became a 500 | `cp_attestation::GateError::Denied` carries a non-optional reason |
-//! | `AWS SigV4` never run against live KMS | no AWS backend is claimed here |
-//!
-//! The last one is worth stating plainly: this crate ships one KMS backend,
-//! the in-process software backend, which is evaluation-only. No
-//! cloud KMS path is implemented, so none is claimed to work.
+//! This crate uses the in-process software key backend for evaluation. No
+//! production cloud KMS path is implemented.
 
 pub mod auth;
 pub mod error;

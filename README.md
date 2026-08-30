@@ -38,11 +38,14 @@ above. The wider fleet and operator surface remains future work.
 | Change Date | — | `2030-08-11`, or four years after first public distribution of a version, whichever comes first for that version |
 | Repository | `Mindpool-Labs/ne-enclave` (public) | this repo |
 
-BSL-1.1 permits production use, including commercial use, by anyone. The one
-carve-out is offering this control plane itself to third parties as a
-competing hosted service. Running it as the control plane for infrastructure
-you own or operate — including on behalf of your own customers — is expressly
-permitted by the Additional Use Grant in `LICENSE`.
+BSL-1.1 permits production use, including commercial use, by anyone. The
+Additional Use Grant restricts offering the Licensed Work, or a derivative, to
+third parties as a hosted or managed service when that service gives them the
+substantial functionality of the Licensed Work. Competition is not a condition.
+The grant permits operating it as the control plane for infrastructure you own
+or operate, including on behalf of your customers and as a component of your
+own product, when the Licensed Work is not itself the offered product. See
+`LICENSE` for the governing terms.
 
 **Change Date stamping.** The `Change Date` and change-license parameters in
 `LICENSE` govern each distributed version. Cargo manifests use `BUSL-1.1`, the

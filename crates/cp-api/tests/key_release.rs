@@ -159,8 +159,7 @@ async fn wrap_then_release_round_trips_the_dek() {
     assert_eq!(got, dek);
 }
 
-/// A spent nonce is refused. This is the check the reference implementation
-/// raced on.
+/// A spent nonce is refused.
 #[tokio::test]
 async fn a_replayed_nonce_is_denied_with_403() {
     let app = app();
@@ -227,10 +226,7 @@ async fn a_gate_denial_does_not_spend_the_nonce() {
 /// Every distinct gate denial reaches the client as a 403 with a reason, and
 /// none of them is reported as an outage.
 ///
-/// Conflating a denial with a 500 was the reference implementation's sixth
-/// defect. The earlier version of this test only re-checked the untrusted-
-/// signer case already covered above, so it added nothing; this sweeps the
-/// denial kinds that are actually reachable.
+/// This test sweeps the denial kinds that are reachable at this endpoint.
 #[tokio::test]
 async fn every_gate_denial_is_a_403_with_a_reason_never_a_500() {
     let app = app();
@@ -411,7 +407,7 @@ async fn malformed_fields_are_400_not_403() {
     let ok_wrap_nonce = B64.encode([0u8; 12]);
 
     let cases: Vec<(&str, serde_json::Value)> = vec![
-        // dek_b64 that is not 32 bytes: the reference wrapped this silently.
+        // dek_b64 must contain exactly 32 bytes.
         ("short dek", {
             let mut b = wrap_body([77u8; 32], 300);
             b["dek_b64"] = B64.encode([1u8; 4]).into();
@@ -422,7 +418,7 @@ async fn malformed_fields_are_400_not_403() {
             b["dek_b64"] = "!!!not base64!!!".into();
             b
         }),
-        // freshness_seconds: 0 disabled replay protection in the reference.
+        // A zero freshness window would disable replay protection.
         ("zero freshness", wrap_body([77u8; 32], 0)),
         ("unbounded freshness", wrap_body([77u8; 32], u64::MAX)),
         // The binding fields are width-checked to keep the AAD unambiguous.
