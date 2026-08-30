@@ -91,11 +91,14 @@ impl PostgresNonceStore {
     /// Delete no more than 10,000 expired nonce digests.
     pub async fn prune_expired(&self, now: i64) -> Result<u64, NonceStoreError> {
         sqlx::query(
-            "DELETE FROM spent_attestation_nonces \
-             WHERE nonce_sha256 IN ( \
+            "WITH candidates AS ( \
                  SELECT nonce_sha256 FROM spent_attestation_nonces \
                  WHERE expires_at < $1 ORDER BY expires_at LIMIT $2 \
-             )",
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM spent_attestation_nonces AS target USING candidates \
+             WHERE target.nonce_sha256 = candidates.nonce_sha256 \
+             AND target.expires_at < $1",
         )
         .bind(now)
         .bind(PRUNE_LIMIT)
