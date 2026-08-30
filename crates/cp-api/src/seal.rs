@@ -16,15 +16,16 @@
 //! vary freely per request while replaying the same evidence. They are parsed
 //! by separate functions into separate types for that reason.
 
-use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::{Extension, Json};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use cp_attestation::{Evidence, Nonce, SealingPolicy};
 use cp_kms::{BindingContext, WrappedDek};
 use zeroize::Zeroizing;
 
+use crate::auth::{ClientPrincipal, authenticate_request};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -219,9 +220,10 @@ fn decode_challenge_nonce(value: &str) -> Result<Nonce, ApiError> {
 ///
 /// # Errors
 ///
-/// 400 on malformed input, 401 on a bad token, 500 if the backend fails.
+/// 400 on malformed input, 401 on bad credentials, 500 if the backend fails.
 pub async fn wrap_dek(
     State(state): State<AppState>,
+    principal: Option<Extension<ClientPrincipal>>,
     headers: HeaderMap,
     Json(body): Json<WrapDekRequest>,
 ) -> Result<Json<WrapDekResponse>, ApiError> {
@@ -239,7 +241,11 @@ pub async fn wrap_dek(
     )?;
 
     // auth
-    state.token.check(bearer(&headers))?;
+    authenticate_request(
+        &state.auth,
+        principal.as_ref().map(|p| &p.0),
+        bearer(&headers),
+    )?;
 
     // wrap — a dependency failure is a 503; other backend faults are 500.
     let wrapped = state.kms.wrap(&dek, &ctx).await?;
@@ -268,11 +274,12 @@ pub async fn wrap_dek(
 ///
 /// # Errors
 ///
-/// 400 on malformed input, 401 on a bad token, 403 on a gate denial, a replay,
+/// 400 on malformed input, 401 on bad credentials, 403 on a gate denial, a replay,
 /// or an unwrap authentication failure, 503 on dependency unavailability, and
 /// 500 on another internal fault.
 pub async fn release_dek(
     State(state): State<AppState>,
+    principal: Option<Extension<ClientPrincipal>>,
     headers: HeaderMap,
     Json(body): Json<ReleaseDekRequest>,
 ) -> Result<Json<ReleaseDekResponse>, ApiError> {
@@ -300,7 +307,11 @@ pub async fn release_dek(
     }
 
     // ---- auth -----------------------------------------------------------
-    state.token.check(bearer(&headers))?;
+    authenticate_request(
+        &state.auth,
+        principal.as_ref().map(|p| &p.0),
+        bearer(&headers),
+    )?;
 
     // ---- attestation gate (authoritative) -------------------------------
     let now = (state.now)();

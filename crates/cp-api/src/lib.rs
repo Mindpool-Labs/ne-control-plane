@@ -57,7 +57,7 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// # Why authentication is not a middleware layer
 ///
 /// The specified check order is `parse → validate → auth → gate → replay →
-/// unwrap`, so validation runs before the token is checked. A `tower` auth
+/// unwrap`, so validation runs before the request credential is checked. A `tower` auth
 /// layer would run before the body is parsed and invert that. The tradeoff is
 /// accepted knowingly: an unauthenticated caller learns whether its request
 /// was well-formed, which is a shape oracle and not a secret, and

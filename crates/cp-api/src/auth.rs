@@ -1,17 +1,66 @@
-//! Bearer-token authentication for the key-release endpoints.
+//! Authentication for the key-release endpoints.
 //!
 //! The runtime client sends `Authorization: Bearer <api key>`
 //! (`ne_seal::key_release_cp`), and distinguishes 401 from every other
 //! failure, so a credential problem has to be its own outcome rather than a
 //! generic denial.
 //!
-//! Bearer-token authentication is transitional. mTLS is the production target;
-//! a bearer token is what the current runtime client speaks.
+//! Production traffic is authenticated by the TLS server's client certificate
+//! principal. A bearer token exists only for explicit development mode.
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::ApiError;
+
+/// Authenticated client identity.
+///
+/// A certificate fingerprint is a persistent identifier, so diagnostics may
+/// expose only its short prefix. Development has one fixed, non-secret
+/// identity; it is never derived from the configured bearer token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClientPrincipal {
+    origin: PrincipalOrigin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrincipalOrigin {
+    Certificate { certificate_sha256: [u8; 32] },
+    Development,
+}
+
+impl ClientPrincipal {
+    /// Construct the principal injected by the TLS server after client
+    /// certificate validation.
+    #[must_use]
+    pub const fn from_fingerprint(certificate_sha256: [u8; 32]) -> Self {
+        Self {
+            origin: PrincipalOrigin::Certificate { certificate_sha256 },
+        }
+    }
+
+    const fn development() -> Self {
+        Self {
+            origin: PrincipalOrigin::Development,
+        }
+    }
+}
+
+impl std::fmt::Debug for ClientPrincipal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.origin {
+            PrincipalOrigin::Certificate { certificate_sha256 } => write!(
+                f,
+                "ClientPrincipal({:02x}{:02x}{:02x}{:02x})",
+                certificate_sha256[0],
+                certificate_sha256[1],
+                certificate_sha256[2],
+                certificate_sha256[3],
+            ),
+            PrincipalOrigin::Development => f.write_str("ClientPrincipal(development)"),
+        }
+    }
+}
 
 /// The expected bearer token.
 ///
@@ -100,11 +149,46 @@ impl BearerToken {
     }
 }
 
+/// Authentication configured for the key-release API.
+#[derive(Clone, Debug)]
+pub enum AuthMode {
+    /// Production traffic must carry the TLS server's validated certificate
+    /// identity. Bearer credentials do not authenticate this mode.
+    MutualTls,
+    /// Development traffic accepts only this configured bearer credential.
+    DevelopmentBearer(BearerToken),
+}
+
+/// Authenticate one API request.
+///
+/// Production accepts only the client principal injected by the TLS server.
+/// Development accepts only its configured bearer and returns one fixed,
+/// non-secret development identity. A certificate principal alone never
+/// authenticates development traffic.
+///
+/// # Errors
+///
+/// Returns [`ApiError::Unauthorized`] when the configured mode's credential
+/// is absent, malformed, or invalid.
+pub fn authenticate_request(
+    mode: &AuthMode,
+    principal: Option<&ClientPrincipal>,
+    authorization: Option<&str>,
+) -> Result<ClientPrincipal, ApiError> {
+    match mode {
+        AuthMode::MutualTls => principal.copied().ok_or(ApiError::Unauthorized),
+        AuthMode::DevelopmentBearer(token) => {
+            token.check(authorization)?;
+            Ok(ClientPrincipal::development())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::BearerToken;
+    use super::{BearerToken, ClientPrincipal};
     use crate::error::ApiError;
 
     const TOKEN: &str = "s3cret-token-long-enough";
@@ -166,5 +250,16 @@ mod tests {
 
         assert!(!rendered.contains("s3cret"), "{rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    /// Certificate identities may reach diagnostics, so only a short stable
+    /// prefix is safe to expose. The full digest is a persistent identifier.
+    #[test]
+    fn certificate_principal_debug_exposes_only_eight_lowercase_hex_characters() {
+        let fingerprint = [0xabu8; 32];
+        let rendered = format!("{:?}", ClientPrincipal::from_fingerprint(fingerprint));
+
+        assert!(rendered.contains("abababab"), "{rendered}");
+        assert!(!rendered.contains(&"ab".repeat(32)), "{rendered}");
     }
 }
