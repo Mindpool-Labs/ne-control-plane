@@ -1,23 +1,33 @@
 # NeuronEdge Enclave Control Plane
 
-This private BSL-1.1 repository contains the pre-GA control plane for
-attestation-gated sealed-key release. It is not a GA product or a public
+This private BSL-1.1 repository contains the verified pre-GA runner-enrollment
+and key-release slice. It is not a full control-plane GA product or a public
 distribution.
 
 ## Implemented slice
 
 The current key-release service has these production-shaped controls:
 
-- Native runner mTLS. The API accepts a runner only when its client
-  certificate chains to the configured runner CA.
+- Native runner mTLS and verified enrollment. The API accepts a runner only
+  when its client certificate chains to the configured runner CA and its exact
+  leaf fingerprint maps to an active enrolled identity and policy binding.
 - PostgreSQL replay protection. An attestation nonce is claimed atomically and
   remains spent until its expiry.
-- An OpenBao-verified Transit backend. The service uses Transit to wrap and
-  unwrap data-encryption keys with the authenticated snapshot binding.
+- Immutable snapshot bindings and same-runner restore grants. Wrap and release
+  require the tenant, runner, workspace, snapshot, and policy records to match.
+- Ordered lifecycle revocation. Tenant, runner, certificate, policy binding,
+  and grant changes take effect before a subsequent key release can proceed.
+- An external KMS reference proof. The service uses HTTPS OpenBao Transit to
+  wrap and unwrap data-encryption keys with the authenticated snapshot binding.
+  OpenBao is the verified reference, not a required product dependency.
 
 The service has no fleet control, audit aggregation, policy authoring, evidence
 export, operator authentication or UI, or high availability. These functions
 are explicitly absent from this pre-GA slice.
+
+The mTLS certificate maps to an enrolled verified identity. It does not prove
+that the TLS private key is physically inside a TEE, prevent a deliberate relay
+by that enrolled identity, or attest the complete guest-code image.
 
 ## Licensing
 
@@ -104,6 +114,37 @@ through the v2 client. Start the new build with the confirmation flag only
 after every required v1 snapshot has completed this procedure. The service
 does not automatically unwrap or migrate a v1 seal.
 
+## API and lifecycle administration
+
+Production exposes `POST /v2/seal/wrap-dek` and
+`POST /v2/seal/release-dek`. It exposes no v1 key-release route. The explicit
+development migration mode uses an ephemeral development authorizer and a
+loopback-only listener; it is not a production fallback.
+
+The local, non-listening administrative commands manage the durable
+authorization records:
+
+- `tenant create` and `tenant disable`
+- `runner enroll`, `runner suspend`, `runner activate`, and `runner revoke`
+- `certificate rotate` and `certificate revoke`
+- `binding revoke`
+- `grant create` and `grant revoke`
+
+Enrollment validates the configured runner CA chain, stores an exact leaf
+certificate fingerprint, parses strict policy and evidence inputs, checks an
+exact nonce, and verifies the runner identity before one atomic database write.
+It does not persist the PEM input, evidence, nonce, bearer token, or a private
+key. Lifecycle commands report a stable affected identifier and final state;
+they do not print secret material or a complete certificate fingerprint.
+
+Release verifies the mTLS principal, evidence, durable authorization, immutable
+snapshot binding, and restore grant before it claims the nonce or calls the
+KMS. An authentication, evidence, authorization, binding, grant, or replay
+denial at that stage does not spend a nonce and does not unwrap a key. After a
+successful claim, the nonce is spent before KMS unwrap. An unwrap error or
+KMS-side authentication failure also leaves that nonce spent, so a retry needs
+fresh evidence and a fresh nonce.
+
 ## Image and checks
 
 The production image contains `cp-server`, CA certificates, and its required
@@ -119,7 +160,11 @@ sh scripts/test-integration.sh
 
 The script creates short-lived PostgreSQL and OpenBao credentials, masks them
 in GitHub Actions, and removes its scoped containers and temporary files when
-it exits.
+it exits. It proves the v2 mTLS path, restart durability, denied release after
+revocation on a retained TLS connection, KMS and PostgreSQL outage atomicity,
+and one immutable binding winner under a controlled race. This is local,
+production-shaped evidence, not a full control-plane GA or a production
+deployment validation.
 
 ## Related repositories
 
