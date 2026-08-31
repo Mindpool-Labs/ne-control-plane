@@ -80,7 +80,8 @@ cp-server serve \
   --transit-key ne-snapshot-kek \
   --tls-cert-file /run/secrets/server-cert.pem \
   --tls-key-file /run/secrets/server-key.pem \
-  --runner-ca-file /run/secrets/runner-ca.pem
+  --runner-ca-file /run/secrets/runner-ca.pem \
+  --confirm-no-v1-control-plane-seals
 ```
 
 The mTLS API listener defaults to `0.0.0.0:8443`. The plaintext probe listener
@@ -91,6 +92,17 @@ Transit readiness state; a probe request does not call either dependency.
 Use a least-privilege Transit token policy. It needs only `update` permission
 on `transit/encrypt/ne-snapshot-kek` and `transit/decrypt/ne-snapshot-kek`. Do
 not grant key administration, listing, or broad Transit access.
+
+### Upgrade from v1 control-plane seals
+
+Production serves only v2 key-release endpoints. The required
+`--confirm-no-v1-control-plane-seals` flag records that the operator has
+completed the v1 cutover. Before the upgrade, use the old build with each
+snapshot's original policy and runtime context to restore every v1
+control-plane seal. Reseal the recovered snapshot with v2 and verify recovery
+through the v2 client. Start the new build with the confirmation flag only
+after every required v1 snapshot has completed this procedure. The service
+does not automatically unwrap or migrate a v1 seal.
 
 ## Image and checks
 
