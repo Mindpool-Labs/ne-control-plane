@@ -36,6 +36,7 @@ use tokio::time::{Duration, sleep, timeout};
 static NEXT_VALUE: AtomicU64 = AtomicU64::new(0);
 const NOW: i64 = 1_700_000_000;
 const SNAPSHOT_RACE_LOCK: i64 = 0x4e45_5241;
+const ENROLLMENT_RACE_LOCK: i64 = 0x4e45_5243;
 
 fn test_database_url() -> String {
     env::var("TEST_DATABASE_URL")
@@ -223,6 +224,164 @@ impl SnapshotRaceDatabase {
         .await
         .expect("drop isolated race schema");
         self.first_pool.close().await;
+        self.control.close().await;
+        self.admin.close().await;
+    }
+}
+
+struct EnrollmentRaceDatabase {
+    winner: PostgresAuthorizationStore,
+    loser: PostgresAuthorizationStore,
+    winner_pool: PgPool,
+    loser_pool: PgPool,
+    control: PgPool,
+    admin: PgPool,
+    schema: String,
+}
+
+impl EnrollmentRaceDatabase {
+    async fn new() -> Self {
+        let database_url = test_database_url();
+        let unique = NEXT_VALUE.fetch_add(1, Ordering::Relaxed);
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after epoch")
+            .as_nanos();
+        let schema = format!("cp_enrollment_race_{started_at}_{unique}");
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .expect("connect enrollment race administrator");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&admin)
+            .await
+            .expect("create enrollment race schema");
+        let separator = if database_url.contains('?') { '&' } else { '?' };
+        let scoped_url = format!("{database_url}{separator}options%5Bsearch_path%5D={schema}");
+        let winner_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "{scoped_url}&application_name=enrollment-race-winner"
+            ))
+            .await
+            .expect("connect enrollment winner");
+        let winner = PostgresAuthorizationStore::new(winner_pool.clone());
+        winner.migrate().await.expect("migrate enrollment race");
+        let loser_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "{scoped_url}&application_name=enrollment-race-loser"
+            ))
+            .await
+            .expect("connect enrollment loser");
+        let loser = PostgresAuthorizationStore::new(loser_pool.clone());
+        let control = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&scoped_url)
+            .await
+            .expect("connect enrollment gate controller");
+        Self {
+            winner,
+            loser,
+            winner_pool,
+            loser_pool,
+            control,
+            admin,
+            schema,
+        }
+    }
+
+    async fn hold_certificate_insert_gate(&self) {
+        sqlx::query(
+            "CREATE FUNCTION wait_for_enrollment_certificate_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock(1313165891); RETURN NEW; END; $$",
+        ).execute(&self.winner_pool).await.expect("create enrollment gate function");
+        sqlx::query(
+            "CREATE TRIGGER enrollment_certificate_insert_gate BEFORE INSERT ON runner_certificates \
+             FOR EACH ROW EXECUTE FUNCTION wait_for_enrollment_certificate_insert()",
+        ).execute(&self.winner_pool).await.expect("create enrollment gate trigger");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(ENROLLMENT_RACE_LOCK)
+            .execute(&self.control)
+            .await
+            .expect("hold enrollment gate");
+    }
+
+    async fn backend_identity(&self) -> (i32, i32, i32, (i32, i32, i32, i32)) {
+        let winner_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&self.winner_pool)
+            .await
+            .unwrap();
+        let loser_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&self.loser_pool)
+            .await
+            .unwrap();
+        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&self.control)
+            .await
+            .unwrap();
+        let lock = sqlx::query_as(
+            "SELECT database::int4, classid::int4, objid::int4, objsubid::int4 FROM pg_locks \
+             WHERE pid = $1 AND locktype = 'advisory' AND granted",
+        )
+        .bind(gate_pid)
+        .fetch_one(&self.admin)
+        .await
+        .unwrap();
+        (winner_pid, loser_pid, gate_pid, lock)
+    }
+
+    async fn wait_for_advisory_gate(
+        &self,
+        waiting_pid: i32,
+        gate_pid: i32,
+        lock: (i32, i32, i32, i32),
+    ) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let observed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' \
+                     AND database = $2 AND classid = $3 AND objid = $4 AND objsubid = $5 AND NOT granted \
+                     AND $6 = ANY(pg_blocking_pids(pid)))",
+                ).bind(waiting_pid).bind(lock.0).bind(lock.1).bind(lock.2).bind(lock.3).bind(gate_pid)
+                 .fetch_one(&self.admin).await.unwrap();
+                if observed { return; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("winner waits on exact enrollment gate");
+    }
+
+    async fn wait_for_blocker(&self, waiting_pid: i32, blocker_pid: i32) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let observed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND $2 = ANY(pg_blocking_pids(pid)))",
+                ).bind(waiting_pid).bind(blocker_pid).fetch_one(&self.admin).await.unwrap();
+                if observed { return; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("loser is blocked by named winner");
+    }
+
+    async fn release_certificate_insert_gate(&self) {
+        sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(ENROLLMENT_RACE_LOCK)
+            .execute(&self.control)
+            .await
+            .expect("release enrollment gate");
+    }
+
+    async fn teardown(self) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA \"{}\" CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .expect("drop enrollment race schema");
+        self.winner_pool.close().await;
+        self.loser_pool.close().await;
         self.control.close().await;
         self.admin.close().await;
     }
@@ -706,6 +865,230 @@ async fn exact_administrative_enrollment_is_idempotent_and_grant_ttl_is_bounded(
             .await,
         Err(AuthorizationError::InvalidInput),
     );
+}
+
+/// Verified enrollment commits the runner, leaf fingerprint, and identity
+/// policy binding as one durable unit. Exact retries are safe; a disabled
+/// tenant leaves no partial runner record.
+#[tokio::test]
+async fn verified_enrollment_is_atomic_and_exactly_idempotent() {
+    let (store, pool) = migrated_store_and_pool().await;
+    let tenant = TenantId::new("tenant-atomic-enrollment").unwrap();
+    let disabled = TenantId::new("tenant-disabled-enrollment").unwrap();
+    let runner = RunnerId::new("runner-atomic-enrollment").unwrap();
+    let rejected = RunnerId::new("runner-rejected-enrollment").unwrap();
+    let fingerprint = CertificateFingerprint::new([0x86; 32]);
+    let policy = [0x87; 32];
+    let identity = verified_software_identity(0x88, 0x89);
+
+    store.create_tenant(&tenant, NOW).await.unwrap();
+    store.create_tenant(&disabled, NOW).await.unwrap();
+    store.disable_tenant(&disabled, NOW + 1).await.unwrap();
+
+    store
+        .enroll_verified_runner(&tenant, &runner, fingerprint, &policy, &identity, NOW + 2)
+        .await
+        .unwrap();
+    store
+        .enroll_verified_runner(&tenant, &runner, fingerprint, &policy, &identity, NOW + 3)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .resolve_active_runner(
+                &ClientPrincipal::from_fingerprint(*fingerprint.as_bytes()),
+                NOW + 3,
+            )
+            .await
+            .is_ok()
+    );
+
+    assert_eq!(
+        store
+            .enroll_verified_runner(
+                &disabled,
+                &rejected,
+                CertificateFingerprint::new([0x90; 32]),
+                &policy,
+                &identity,
+                NOW + 3
+            )
+            .await,
+        Err(AuthorizationError::TenantNotAuthorized)
+    );
+    let records: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM runners WHERE runner_id = $1")
+            .bind(rejected.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(records, 0);
+}
+
+/// An existing runner is an immutable enrollment tuple, not a container that
+/// a second enrollment may extend with a different certificate, policy, or
+/// verified identity. Rotation has its own explicit administrative method.
+#[tokio::test]
+async fn verified_enrollment_rejects_every_changed_immutable_tuple_value() {
+    let (store, pool) = migrated_store_and_pool().await;
+    let tenant = TenantId::new("tenant-enrollment-immutable").unwrap();
+    let runner = RunnerId::new("runner-enrollment-immutable").unwrap();
+    let fingerprint = CertificateFingerprint::new([0x91; 32]);
+    let policy = [0x92; 32];
+    let identity = verified_software_identity(0x93, 0x94);
+    store.create_tenant(&tenant, NOW).await.unwrap();
+    store
+        .enroll_verified_runner(&tenant, &runner, fingerprint, &policy, &identity, NOW)
+        .await
+        .unwrap();
+
+    assert!(
+        store
+            .enroll_verified_runner(
+                &tenant,
+                &runner,
+                CertificateFingerprint::new([0x95; 32]),
+                &policy,
+                &identity,
+                NOW + 1,
+            )
+            .await
+            .is_err()
+    );
+    let snp_chain = synthetic_snp_chain();
+    assert!(
+        store
+            .enroll_verified_runner(
+                &tenant,
+                &runner,
+                fingerprint,
+                &policy,
+                &direct_snp_identity(&snp_chain, 0x99, 0x9a, 0x9b),
+                NOW + 1,
+            )
+            .await
+            .is_err(),
+        "a different verified provider and identity kind must conflict"
+    );
+    assert!(
+        store
+            .enroll_verified_runner(
+                &tenant,
+                &runner,
+                fingerprint,
+                &[0x96; 32],
+                &identity,
+                NOW + 1
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .enroll_verified_runner(
+                &tenant,
+                &runner,
+                fingerprint,
+                &policy,
+                &verified_software_identity(0x97, 0x98),
+                NOW + 1,
+            )
+            .await
+            .is_err()
+    );
+    let certificates: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM runner_certificates WHERE runner_id = $1")
+            .bind(runner.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM runner_attestation_bindings WHERE runner_id = $1",
+    )
+    .bind(runner.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((certificates, bindings), (1, 1));
+}
+
+/// A first enrollment holds the canonical runner lock while its certificate
+/// insert waits at an exact advisory gate. A conflicting first enrollment is
+/// then blocked by that named winner and rolls back after the winner commits.
+#[tokio::test]
+async fn deterministic_first_enrollment_conflict_has_one_coherent_winner() {
+    let database = EnrollmentRaceDatabase::new().await;
+    let tenant = TenantId::new("tenant-enrollment-concurrent").unwrap();
+    let runner = RunnerId::new("runner-enrollment-concurrent").unwrap();
+    let fingerprint = CertificateFingerprint::new([0xa1; 32]);
+    let policy = [0xa2; 32];
+    let identity = verified_software_identity(0xa3, 0xa4);
+    database.winner.create_tenant(&tenant, NOW).await.unwrap();
+    database.hold_certificate_insert_gate().await;
+    let (winner_pid, loser_pid, gate_pid, advisory_lock) = database.backend_identity().await;
+
+    let winner_store = database.winner.clone();
+    let winner_tenant = tenant.clone();
+    let winner_runner = runner.clone();
+    let winner = tokio::spawn(async move {
+        winner_store
+            .enroll_verified_runner(
+                &winner_tenant,
+                &winner_runner,
+                fingerprint,
+                &policy,
+                &identity,
+                NOW,
+            )
+            .await
+    });
+    database
+        .wait_for_advisory_gate(winner_pid, gate_pid, advisory_lock)
+        .await;
+
+    let loser_store = database.loser.clone();
+    let loser_tenant = tenant.clone();
+    let loser_runner = runner.clone();
+    let loser = tokio::spawn(async move {
+        loser_store
+            .enroll_verified_runner(
+                &loser_tenant,
+                &loser_runner,
+                CertificateFingerprint::new([0xa5; 32]),
+                &policy,
+                &verified_software_identity(0xa6, 0xa7),
+                NOW + 1,
+            )
+            .await
+    });
+    database.wait_for_blocker(loser_pid, winner_pid).await;
+    database.release_certificate_insert_gate().await;
+    assert_eq!(winner.await.unwrap(), Ok(()));
+    assert!(loser.await.unwrap().is_err());
+
+    let certificates: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM runner_certificates WHERE runner_id = $1")
+            .bind("runner-enrollment-concurrent")
+            .fetch_one(&database.winner_pool)
+            .await
+            .unwrap();
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM runner_attestation_bindings WHERE runner_id = $1",
+    )
+    .bind("runner-enrollment-concurrent")
+    .fetch_one(&database.winner_pool)
+    .await
+    .unwrap();
+    assert_eq!((certificates, bindings), (1, 1));
+    let stored_fingerprint: Vec<u8> = sqlx::query_scalar(
+        "SELECT certificate_sha256 FROM runner_certificates WHERE runner_id = $1",
+    )
+    .bind("runner-enrollment-concurrent")
+    .fetch_one(&database.winner_pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_fingerprint, fingerprint.as_bytes());
+    database.teardown().await;
 }
 
 /// Stored timestamps are server-owned and do not affect exact administrative retries.

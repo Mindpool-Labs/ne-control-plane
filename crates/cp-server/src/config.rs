@@ -23,6 +23,9 @@ pub struct Cli {
     /// Permit development-only local settings.
     #[arg(long, global = true)]
     development: bool,
+    /// File containing the PostgreSQL connection URL for the selected action.
+    #[arg(long, global = true)]
+    database_url_file: Option<PathBuf>,
     /// Process action to run.
     #[command(subcommand)]
     command: Command,
@@ -54,12 +57,13 @@ impl Cli {
     pub fn into_serve_config(self) -> Result<ServeConfig> {
         let Self {
             development,
+            database_url_file,
             command,
         } = self;
         let Command::Serve(arguments) = command else {
             bail!("serve configuration requires the serve command");
         };
-        (*arguments).into_config(development)
+        (*arguments).into_config(development, database_url_file)
     }
 
     /// Convert the `migrate` command into its required database configuration.
@@ -68,12 +72,38 @@ impl Cli {
     ///
     /// Returns an error when the command is not `migrate`.
     pub fn into_migrate_config(self) -> Result<MigrateConfig> {
-        let Command::Migrate(arguments) = self.command else {
+        let Command::Migrate(_) = self.command else {
             bail!("migration configuration requires the migrate command");
         };
         Ok(MigrateConfig {
-            database_url_file: SecretFile::new(arguments.database_url_file),
+            database_url_file: required_file(self.database_url_file, "database URL")?,
         })
+    }
+
+    /// Convert a non-listening administrative command into its secret-backed
+    /// database configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a listener command is supplied or the database
+    /// URL file was omitted.
+    pub fn into_admin_config(self) -> Result<AdminConfig> {
+        let Self {
+            database_url_file,
+            command,
+            ..
+        } = self;
+        match command {
+            Command::Tenant(_)
+            | Command::Runner(_)
+            | Command::Certificate(_)
+            | Command::Binding(_)
+            | Command::Grant(_) => Ok(AdminConfig {
+                database_url_file: required_file(database_url_file, "database URL")?,
+                command,
+            }),
+            _ => bail!("administrative configuration requires an administrative command"),
+        }
     }
 }
 
@@ -84,6 +114,16 @@ pub enum Command {
     Migrate(MigrateArgs),
     /// Verify preconditions required to start serving requests.
     Serve(Box<ServeArgs>),
+    /// Create or disable durable tenant records without opening a listener.
+    Tenant(TenantArgs),
+    /// Apply runner lifecycle changes without opening a listener.
+    Runner(RunnerArgs),
+    /// Rotate or revoke a runner certificate without opening a listener.
+    Certificate(CertificateArgs),
+    /// Revoke an attestation identity binding without opening a listener.
+    Binding(BindingArgs),
+    /// Issue or revoke a restore grant without opening a listener.
+    Grant(GrantArgs),
 }
 
 impl fmt::Debug for Command {
@@ -91,51 +131,254 @@ impl fmt::Debug for Command {
         match self {
             Self::Migrate(_) => formatter.write_str("Migrate(<redacted>)"),
             Self::Serve(_) => formatter.write_str("Serve(<redacted>)"),
+            Self::Tenant(_) => formatter.write_str("Tenant(<redacted>)"),
+            Self::Runner(_) => formatter.write_str("Runner(<redacted>)"),
+            Self::Certificate(_) => formatter.write_str("Certificate(<redacted>)"),
+            Self::Binding(_) => formatter.write_str("Binding(<redacted>)"),
+            Self::Grant(_) => formatter.write_str("Grant(<redacted>)"),
         }
     }
 }
 
+/// Tenant lifecycle command arguments.
+#[derive(Args)]
+pub struct TenantArgs {
+    /// Tenant lifecycle action.
+    #[command(subcommand)]
+    pub action: TenantAction,
+}
+
+/// Tenant lifecycle action.
+#[derive(Subcommand)]
+pub enum TenantAction {
+    /// Create an active tenant.
+    Create {
+        /// Tenant identifier.
+        #[arg(long)]
+        tenant_id: String,
+    },
+    /// Disable a tenant terminally.
+    Disable {
+        /// Tenant identifier.
+        #[arg(long)]
+        tenant_id: String,
+    },
+}
+
+/// Runner lifecycle and verified-enrollment command arguments.
+#[derive(Args)]
+pub struct RunnerArgs {
+    /// Runner action.
+    #[command(subcommand)]
+    pub action: RunnerAction,
+}
+
+/// Runner action.
+#[derive(Subcommand)]
+pub enum RunnerAction {
+    /// Enroll one runner, certificate, and verified policy identity.
+    Enroll(EnrollArgs),
+    /// Suspend an active runner.
+    Suspend {
+        /// Runner identifier.
+        #[arg(long)]
+        runner_id: String,
+    },
+    /// Reactivate a suspended runner.
+    Activate {
+        /// Runner identifier.
+        #[arg(long)]
+        runner_id: String,
+    },
+    /// Revoke a runner terminally.
+    Revoke {
+        /// Runner identifier.
+        #[arg(long)]
+        runner_id: String,
+    },
+}
+
+/// Verified enrollment inputs.
+#[derive(Args)]
+pub struct EnrollArgs {
+    /// Tenant to own the runner.
+    #[arg(long)]
+    pub tenant_id: String,
+    /// Runner to enroll.
+    #[arg(long)]
+    pub runner_id: String,
+    /// Leaf-first PEM certificate bundle.
+    #[arg(long)]
+    pub certificate_file: PathBuf,
+    /// Runner CA PEM bundle that must validate the leaf certificate.
+    #[arg(long)]
+    pub runner_ca_file: PathBuf,
+    /// Strict sealing-policy JSON file.
+    #[arg(long)]
+    pub policy_file: PathBuf,
+    /// Attestation evidence JSON file.
+    #[arg(long)]
+    pub evidence_file: PathBuf,
+    /// Raw enrollment nonce file.
+    #[arg(long)]
+    pub nonce_file: PathBuf,
+}
+
+/// Certificate lifecycle command arguments.
+#[derive(Args)]
+pub struct CertificateArgs {
+    /// Certificate action.
+    #[command(subcommand)]
+    pub action: CertificateAction,
+}
+
+/// Certificate action.
+#[derive(Subcommand)]
+pub enum CertificateAction {
+    /// Add a new active certificate without revoking the old certificate.
+    Rotate {
+        /// Tenant identifier.
+        #[arg(long)]
+        tenant_id: String,
+        /// Runner identifier.
+        #[arg(long)]
+        runner_id: String,
+        /// Leaf-first PEM certificate bundle.
+        #[arg(long)]
+        certificate_file: PathBuf,
+        /// Runner CA PEM bundle that must validate the leaf certificate.
+        #[arg(long)]
+        runner_ca_file: PathBuf,
+    },
+    /// Revoke a parsed leaf certificate terminally.
+    Revoke {
+        /// Leaf-first PEM certificate bundle.
+        #[arg(long)]
+        certificate_file: PathBuf,
+    },
+}
+
+/// Binding lifecycle command arguments.
+#[derive(Args)]
+pub struct BindingArgs {
+    /// Binding action.
+    #[command(subcommand)]
+    pub action: BindingAction,
+}
+
+/// Binding action.
+#[derive(Subcommand)]
+pub enum BindingAction {
+    /// Revoke an existing identity-policy binding.
+    Revoke {
+        /// Tenant identifier.
+        #[arg(long)]
+        tenant_id: String,
+        /// Runner identifier.
+        #[arg(long)]
+        runner_id: String,
+        /// Strict sealing-policy JSON file.
+        #[arg(long)]
+        policy_file: PathBuf,
+        /// Attestation provider name.
+        #[arg(long)]
+        provider: String,
+        /// Hex SHA-256 hash of the exact verified identity bytes.
+        #[arg(long)]
+        identity_sha256: String,
+    },
+}
+
+/// Restore-grant lifecycle command arguments.
+#[derive(Args)]
+pub struct GrantArgs {
+    /// Grant action.
+    #[command(subcommand)]
+    pub action: GrantAction,
+}
+
+/// Restore-grant action.
+#[derive(Subcommand)]
+pub enum GrantAction {
+    /// Issue a bounded same-runner restore grant.
+    Create(GrantCreateArgs),
+    /// Revoke a restore grant terminally.
+    Revoke {
+        /// Restore-grant identifier.
+        #[arg(long)]
+        grant_id: String,
+    },
+}
+
+/// Restore-grant issuance inputs.
+#[derive(Args)]
+pub struct GrantCreateArgs {
+    /// Restore-grant identifier.
+    #[arg(long)]
+    pub grant_id: String,
+    /// Owning tenant identifier.
+    #[arg(long)]
+    pub tenant_id: String,
+    /// Destination runner identifier.
+    #[arg(long)]
+    pub runner_id: String,
+    /// Immutable snapshot identifier.
+    #[arg(long)]
+    pub snapshot_id: String,
+    /// Destination workspace identifier.
+    #[arg(long)]
+    pub destination_workspace_id: String,
+    /// Grant validity start, as Unix seconds.
+    #[arg(long)]
+    pub not_before: i64,
+    /// Grant validity end, as Unix seconds.
+    #[arg(long)]
+    pub expires_at: i64,
+}
+
 /// Arguments unique to the migration command.
 #[derive(Args)]
-pub struct MigrateArgs {
-    /// File containing the PostgreSQL connection URL.
-    #[arg(long)]
-    database_url_file: PathBuf,
-}
+pub struct MigrateArgs {}
 
 /// Arguments used to configure the server process.
 #[derive(Args)]
 pub struct ServeArgs {
-    /// File containing the PostgreSQL connection URL.
-    #[arg(long, required_unless_present = "development")]
-    database_url_file: Option<PathBuf>,
+    /// Acknowledge that production does not serve legacy v1 control-plane seals.
+    #[arg(long)]
+    confirm_no_v1_control_plane_seals: bool,
+    /// File containing the development bearer token.
+    #[arg(long)]
+    development_bearer_token_file: Option<PathBuf>,
+    /// Expose v1 aliases only with development bearer authentication.
+    #[arg(long)]
+    development_v1_migration: bool,
     /// File containing the Transit bearer token.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     transit_token_file: Option<PathBuf>,
     /// Optional PEM CA bundle used to validate the Transit TLS endpoint.
     #[arg(long)]
     transit_ca_cert_file: Option<PathBuf>,
     /// HTTPS URL for the Transit-compatible KMS endpoint.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     transit_url: Option<String>,
     /// Transit mount that exposes the KMS API.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     transit_mount: Option<String>,
     /// Transit key used for control-plane DEK wrapping.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     transit_key: Option<String>,
     /// PEM certificate presented by the API listener.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     tls_cert_file: Option<PathBuf>,
     /// PEM private key presented by the API listener.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     tls_key_file: Option<PathBuf>,
     /// PEM CA bundle used to authenticate runners.
-    #[arg(long, required_unless_present = "development")]
+    #[arg(long)]
     runner_ca_file: Option<PathBuf>,
     /// API listener address.
-    #[arg(long, default_value = API_BIND)]
-    api_bind: SocketAddr,
+    #[arg(long)]
+    api_bind: Option<SocketAddr>,
     /// Probe listener address.
     #[arg(long, default_value = PROBE_BIND)]
     probe_bind: SocketAddr,
@@ -166,7 +409,14 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
-    fn into_config(self, development: bool) -> Result<ServeConfig> {
+    fn into_config(
+        self,
+        development: bool,
+        database_url_file: Option<PathBuf>,
+    ) -> Result<ServeConfig> {
+        if !development && !self.confirm_no_v1_control_plane_seals {
+            bail!("production requires --confirm-no-v1-control-plane-seals");
+        }
         if self.request_timeout_seconds == 0 {
             bail!("request timeout must be greater than zero");
         }
@@ -176,7 +426,55 @@ impl ServeArgs {
         if self.connection_limit == 0 {
             bail!("connection limit must be greater than zero");
         }
-        let database_url_file = required_file(self.database_url_file, "database URL")?;
+        let api_bind = match self.api_bind {
+            Some(address) => address,
+            None if development => "127.0.0.1:8443"
+                .parse()
+                .map_err(|_| anyhow::anyhow!("development API bind was invalid"))?,
+            None => API_BIND
+                .parse()
+                .map_err(|_| anyhow::anyhow!("API bind was invalid"))?,
+        };
+        if development {
+            let development_bearer_token_file = self
+                .development_bearer_token_file
+                .map(SecretFile::new)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("development requires --development-bearer-token-file")
+                })?;
+            if !api_bind.ip().is_loopback() || !self.probe_bind.ip().is_loopback() {
+                bail!("development listeners must use loopback addresses");
+            }
+            development_bearer_token_file.read_bearer_token()?;
+            return Ok(ServeConfig {
+                database_url_file: None,
+                transit_token_file: None,
+                transit_ca_cert_file: None,
+                transit_url: None,
+                transit_mount: None,
+                transit_key: None,
+                tls_cert_file: None,
+                tls_key_file: None,
+                runner_ca_file: None,
+                development_bearer_token_file: Some(development_bearer_token_file),
+                development_v1_migration: self.development_v1_migration,
+                development: true,
+                api_bind,
+                probe_bind: self.probe_bind,
+                request_timeout: Duration::from_secs(self.request_timeout_seconds),
+                transit_timeout: Duration::from_secs(self.transit_timeout_seconds),
+                database_acquire_timeout: Duration::from_secs(
+                    self.database_acquire_timeout_seconds,
+                ),
+                database_pool_max: self.database_pool_max,
+                concurrency_limit: self.concurrency_limit,
+                connection_limit: self.connection_limit,
+                shutdown_drain_timeout: Duration::from_secs(self.shutdown_drain_timeout_seconds),
+                readiness_interval: Duration::from_secs(self.readiness_interval_seconds),
+                transit_mode: None,
+            });
+        }
+        let database_url_file = required_file(database_url_file, "database URL")?;
         let transit_token_file = required_file(self.transit_token_file, "Transit token")?;
         let transit_ca_cert_file = self.transit_ca_cert_file.map(SecretFile::new);
         let tls_cert_file = required_file(self.tls_cert_file, "TLS certificate")?;
@@ -185,19 +483,22 @@ impl ServeArgs {
         let transit_url = required_value(self.transit_url, "Transit URL")?;
         let transit_mount = required_value(self.transit_mount, "Transit mount")?;
         let transit_key = required_value(self.transit_key, "Transit key")?;
-        let transit_mode = transit_mode(&transit_url, development)?;
+        let transit_mode = transit_mode(&transit_url, false)?;
 
         Ok(ServeConfig {
-            database_url_file,
-            transit_token_file,
+            database_url_file: Some(database_url_file),
+            transit_token_file: Some(transit_token_file),
             transit_ca_cert_file,
-            transit_url,
-            transit_mount,
-            transit_key,
-            tls_cert_file,
-            tls_key_file,
-            runner_ca_file,
-            api_bind: self.api_bind,
+            transit_url: Some(transit_url),
+            transit_mount: Some(transit_mount),
+            transit_key: Some(transit_key),
+            tls_cert_file: Some(tls_cert_file),
+            tls_key_file: Some(tls_key_file),
+            runner_ca_file: Some(runner_ca_file),
+            development_bearer_token_file: None,
+            development_v1_migration: false,
+            development: false,
+            api_bind,
             probe_bind: self.probe_bind,
             request_timeout: Duration::from_secs(self.request_timeout_seconds),
             transit_timeout: Duration::from_secs(self.transit_timeout_seconds),
@@ -207,7 +508,7 @@ impl ServeArgs {
             connection_limit: self.connection_limit,
             shutdown_drain_timeout: Duration::from_secs(self.shutdown_drain_timeout_seconds),
             readiness_interval: Duration::from_secs(self.readiness_interval_seconds),
-            transit_mode,
+            transit_mode: Some(transit_mode),
         })
     }
 }
@@ -215,15 +516,18 @@ impl ServeArgs {
 /// Validated server settings.
 #[derive(Clone)]
 pub struct ServeConfig {
-    database_url_file: SecretFile,
-    transit_token_file: SecretFile,
+    database_url_file: Option<SecretFile>,
+    transit_token_file: Option<SecretFile>,
     transit_ca_cert_file: Option<SecretFile>,
-    transit_url: String,
-    transit_mount: String,
-    transit_key: String,
-    tls_cert_file: SecretFile,
-    tls_key_file: SecretFile,
-    runner_ca_file: SecretFile,
+    transit_url: Option<String>,
+    transit_mount: Option<String>,
+    transit_key: Option<String>,
+    tls_cert_file: Option<SecretFile>,
+    tls_key_file: Option<SecretFile>,
+    runner_ca_file: Option<SecretFile>,
+    development_bearer_token_file: Option<SecretFile>,
+    development_v1_migration: bool,
+    development: bool,
     /// API listener address.
     pub api_bind: SocketAddr,
     /// Aggregate probe listener address.
@@ -245,7 +549,7 @@ pub struct ServeConfig {
     /// Delay between aggregate readiness checks.
     pub readiness_interval: Duration,
     /// Transport security mode used for Transit.
-    pub transit_mode: TransitMode,
+    pub transit_mode: Option<TransitMode>,
 }
 
 impl fmt::Debug for ServeConfig {
@@ -265,7 +569,10 @@ impl ServeConfig {
     /// Returns an error when the configured secret file cannot be read or is
     /// empty after trimming whitespace.
     pub fn database_url(&self) -> Result<Zeroizing<String>> {
-        self.database_url_file.read()
+        self.database_url_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("PostgreSQL was unavailable"))?
+            .read()
     }
 
     /// Build the reviewed Transit backend configuration.
@@ -276,35 +583,76 @@ impl ServeConfig {
     pub fn transit_config(&self) -> Result<TransitConfig> {
         let endpoint = self
             .transit_url
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Transit was unavailable"))?
             .parse::<Url>()
             .context("Transit URL was invalid")?;
         Ok(TransitConfig {
             endpoint,
-            mount: self.transit_mount.clone(),
-            key_name: self.transit_key.clone(),
-            token_file: self.transit_token_file.path(),
+            mount: self
+                .transit_mount
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Transit was unavailable"))?,
+            key_name: self
+                .transit_key
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Transit was unavailable"))?,
+            token_file: self
+                .transit_token_file
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Transit was unavailable"))?
+                .path(),
             ca_cert_file: self.transit_ca_cert_file.as_ref().map(SecretFile::path),
             request_timeout: self.transit_timeout,
-            allow_loopback_http: self.transit_mode == TransitMode::DevelopmentLoopbackHttp,
+            allow_loopback_http: self.transit_mode == Some(TransitMode::DevelopmentLoopbackHttp),
         })
     }
 
     /// Return the API certificate path without exposing it through `Debug`.
-    #[must_use]
-    pub fn tls_certificate_file(&self) -> &Path {
-        self.tls_cert_file.as_path()
+    pub fn tls_certificate_file(&self) -> Result<&Path> {
+        self.tls_cert_file
+            .as_ref()
+            .map(SecretFile::as_path)
+            .ok_or_else(|| anyhow::anyhow!("TLS was unavailable"))
     }
 
     /// Return the API private-key path without exposing it through `Debug`.
-    #[must_use]
-    pub fn tls_key_file(&self) -> &Path {
-        self.tls_key_file.as_path()
+    pub fn tls_key_file(&self) -> Result<&Path> {
+        self.tls_key_file
+            .as_ref()
+            .map(SecretFile::as_path)
+            .ok_or_else(|| anyhow::anyhow!("TLS was unavailable"))
     }
 
     /// Return the runner trust-anchor path without exposing it through `Debug`.
+    pub fn runner_ca_file(&self) -> Result<&Path> {
+        self.runner_ca_file
+            .as_ref()
+            .map(SecretFile::as_path)
+            .ok_or_else(|| anyhow::anyhow!("TLS was unavailable"))
+    }
+
+    /// Whether this is the explicit non-persistent development mode.
     #[must_use]
-    pub fn runner_ca_file(&self) -> &Path {
-        self.runner_ca_file.as_path()
+    pub const fn is_development(&self) -> bool {
+        self.development
+    }
+
+    /// Whether development explicitly requested v1 migration aliases.
+    #[must_use]
+    pub const fn development_v1_migration(&self) -> bool {
+        self.development_v1_migration
+    }
+
+    /// Read and validate the development bearer token without broad trimming.
+    pub fn development_bearer_token(&self) -> Result<cp_api::auth::BearerToken> {
+        let token = self
+            .development_bearer_token_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("development bearer token was unavailable"))?
+            .read_bearer_token()?;
+        cp_api::auth::BearerToken::new(token.to_string())
+            .map_err(|_| anyhow::anyhow!("development bearer token was invalid"))
     }
 }
 
@@ -312,6 +660,18 @@ impl ServeConfig {
 #[derive(Clone)]
 pub struct MigrateConfig {
     database_url_file: SecretFile,
+}
+
+/// Secret-backed inputs common to local administrative actions.
+pub struct AdminConfig {
+    database_url_file: SecretFile,
+    pub(crate) command: Command,
+}
+
+impl AdminConfig {
+    pub(crate) fn database_url(&self) -> Result<Zeroizing<String>> {
+        self.database_url_file.read()
+    }
 }
 
 impl fmt::Debug for MigrateConfig {
@@ -371,6 +731,27 @@ impl SecretFile {
             bail!("secret file was empty");
         }
         Ok(secret)
+    }
+
+    fn read_bearer_token(&self) -> Result<Zeroizing<String>> {
+        let mut bytes = Zeroizing::new(
+            std::fs::read(&self.0).map_err(|_| anyhow::anyhow!("secret file was unavailable"))?,
+        );
+        if bytes.ends_with(b"\r\n") {
+            let length = bytes.len().saturating_sub(2);
+            bytes.truncate(length);
+        } else if bytes.ends_with(b"\n") {
+            let length = bytes.len().saturating_sub(1);
+            bytes.truncate(length);
+        }
+        let value =
+            std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("secret file was invalid"))?;
+        if value.len() < cp_api::auth::MIN_TOKEN_LEN
+            || value.bytes().any(|byte| byte.is_ascii_whitespace())
+        {
+            bail!("development bearer token was invalid");
+        }
+        Ok(Zeroizing::new(value.to_owned()))
     }
 }
 

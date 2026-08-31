@@ -1,5 +1,6 @@
 //! Control plane server process foundation.
 
+pub mod admin;
 pub mod config;
 pub mod probes;
 pub mod serve;

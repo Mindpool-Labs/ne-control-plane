@@ -95,6 +95,211 @@ impl PostgresAuthorizationStore {
             Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
+    /// Atomically enroll one verified identity for an active runner.
+    ///
+    /// The caller supplies only values that have already crossed their
+    /// security boundaries: validated IDs, a leaf DER fingerprint, the
+    /// canonical policy digest, and an opaque identity returned by verified
+    /// evidence. Raw enrollment inputs never cross this store boundary.
+    ///
+    /// Rows are locked in the canonical lifecycle order: tenant, runner,
+    /// certificate, then the exact policy binding. The same order is used by
+    /// request-time record and lifecycle revocation transactions.
+    pub async fn enroll_verified_runner(
+        &self,
+        tenant: &TenantId,
+        runner: &RunnerId,
+        fingerprint: CertificateFingerprint,
+        policy: &[u8; 32],
+        identity: &VerifiedAttestationIdentity,
+        now: i64,
+    ) -> Result<(), AuthorizationError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)?;
+
+        let tenant_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM tenants WHERE tenant_id = $1 FOR UPDATE")
+                .bind(tenant.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+        match tenant_state.as_deref() {
+            Some("active") => {}
+            Some(_) => return Err(AuthorizationError::TenantNotAuthorized),
+            None => return Err(AuthorizationError::RunnerNotAuthorized),
+        }
+
+        // The tenant lock serializes initial creation for this tenant. The
+        // unique runner key resolves a simultaneous create attempt without
+        // allowing a conflicting tenant assignment.
+        let runner_inserted = sqlx::query(
+            "INSERT INTO runners (runner_id, tenant_id, state, created_at, revoked_at) \
+             VALUES ($1, $2, 'active', $3, NULL) ON CONFLICT DO NOTHING",
+        )
+        .bind(runner.as_str())
+        .bind(tenant.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        let runner_state: Option<(String, String)> =
+            sqlx::query_as("SELECT tenant_id, state FROM runners WHERE runner_id = $1 FOR UPDATE")
+                .bind(runner.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+        if runner_state
+            .as_ref()
+            .is_none_or(|(owner, state)| !(owner == tenant.as_str() && state == "active"))
+        {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
+
+        if runner_inserted.rows_affected() == 0 {
+            self.require_exact_enrollment_tuple_in_transaction(
+                &mut tx,
+                tenant,
+                runner,
+                fingerprint,
+                policy,
+                identity,
+            )
+            .await?;
+            return tx
+                .commit()
+                .await
+                .map_err(|_| AuthorizationError::Unavailable);
+        }
+
+        sqlx::query(
+            "INSERT INTO runner_certificates \
+             (certificate_sha256, runner_id, tenant_id, state, created_at, revoked_at) \
+             VALUES ($1, $2, $3, 'active', $4, NULL) ON CONFLICT DO NOTHING",
+        )
+        .bind(fingerprint.as_bytes().to_vec())
+        .bind(runner.as_str())
+        .bind(tenant.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        let certificate_state: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT runner_id, tenant_id, state FROM runner_certificates \
+             WHERE certificate_sha256 = $1 FOR UPDATE",
+        )
+        .bind(fingerprint.as_bytes().to_vec())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if certificate_state
+            .as_ref()
+            .is_none_or(|(owner_runner, owner_tenant, state)| {
+                !(owner_runner == runner.as_str()
+                    && owner_tenant == tenant.as_str()
+                    && state == "active")
+            })
+        {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
+
+        let provider = provider_type(identity.provider_type())?;
+        let kind = identity_kind(identity.kind());
+        sqlx::query(
+            "INSERT INTO runner_attestation_bindings \
+             (runner_id, tenant_id, provider_type, identity_kind, identity_sha256, policy_sha256, \
+              state, created_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, NULL) ON CONFLICT DO NOTHING",
+        )
+        .bind(runner.as_str())
+        .bind(tenant.as_str())
+        .bind(provider)
+        .bind(kind)
+        .bind(identity.sha256().to_vec())
+        .bind(policy.to_vec())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        let binding_state: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT tenant_id, identity_kind, state FROM runner_attestation_bindings \
+             WHERE runner_id = $1 AND policy_sha256 = $2 AND provider_type = $3 \
+             AND identity_sha256 = $4 FOR UPDATE",
+        )
+        .bind(runner.as_str())
+        .bind(policy.to_vec())
+        .bind(provider)
+        .bind(identity.sha256().to_vec())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if binding_state
+            .as_ref()
+            .is_none_or(|(owner_tenant, identity_kind, state)| {
+                !(owner_tenant == tenant.as_str() && identity_kind == kind && state == "active")
+            })
+        {
+            return Err(AuthorizationError::PolicyNotAuthorized);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)
+    }
+
+    async fn require_exact_enrollment_tuple_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        tenant: &TenantId,
+        runner: &RunnerId,
+        fingerprint: CertificateFingerprint,
+        policy: &[u8; 32],
+        identity: &VerifiedAttestationIdentity,
+    ) -> Result<(), AuthorizationError> {
+        let certificate_state: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT runner_id, tenant_id, state FROM runner_certificates \
+             WHERE certificate_sha256 = $1 FOR UPDATE",
+        )
+        .bind(fingerprint.as_bytes().to_vec())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if certificate_state
+            .as_ref()
+            .is_none_or(|(owner_runner, owner_tenant, state)| {
+                !(owner_runner == runner.as_str()
+                    && owner_tenant == tenant.as_str()
+                    && state == "active")
+            })
+        {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
+        let provider = provider_type(identity.provider_type())?;
+        let kind = identity_kind(identity.kind());
+        let binding_state: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT tenant_id, identity_kind, state FROM runner_attestation_bindings \
+             WHERE runner_id = $1 AND policy_sha256 = $2 AND provider_type = $3 \
+             AND identity_sha256 = $4 FOR UPDATE",
+        )
+        .bind(runner.as_str())
+        .bind(policy.to_vec())
+        .bind(provider)
+        .bind(identity.sha256().to_vec())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if binding_state
+            .as_ref()
+            .is_none_or(|(owner_tenant, identity_kind, state)| {
+                !(owner_tenant == tenant.as_str() && identity_kind == kind && state == "active")
+            })
+        {
+            return Err(AuthorizationError::PolicyNotAuthorized);
+        }
+        Ok(())
+    }
     /// Transition an active runner to suspended.
     pub async fn suspend_runner(
         &self,

@@ -232,7 +232,12 @@ fn decode_manifest_hash(value: &str) -> Result<[u8; 32], ApiError> {
     Ok(hash)
 }
 
-fn policy_hash(ctx: &BindingContext<'_>) -> Result<[u8; 32], ApiError> {
+/// Extract the policy digest encoded by the runtime-defined wrap binding.
+///
+/// Both enrollment and request handling use this exact digest to select a
+/// durable policy binding. The associated-data layout is owned by `ne-seal`,
+/// so callers must not reimplement its serialization.
+pub fn policy_sha256(ctx: &BindingContext<'_>) -> Result<[u8; 32], ApiError> {
     let associated_data = ctx.associated_data();
     associated_data[associated_data.len().saturating_sub(32)..]
         .try_into()
@@ -280,7 +285,7 @@ pub async fn wrap_dek(
     // ---- policy and immutable snapshot precheck ------------------------
     validate_freshness_band(&body.policy)?;
     cp_attestation::validate_sealing_policy(&body.policy)?;
-    let policy_sha256 = policy_hash(&ctx)?;
+    let policy_sha256 = policy_sha256(&ctx)?;
     state
         .authorizer
         .require_policy_binding(&runner, &policy_sha256, now)
@@ -374,7 +379,7 @@ pub async fn release_dek(
     let identity =
         cp_attestation::verify_runner_evidence(&body.policy, &body.evidence, &challenge, now)?;
     let destination_workspace_id = WorkspaceId::new(body.evidence.workspace_id.clone())?;
-    let policy_sha256 = policy_hash(&ctx)?;
+    let policy_sha256 = policy_sha256(&ctx)?;
     let authorization = ReleaseAuthorization::new(
         &snapshot_id,
         &destination_workspace_id,

@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use cp_postgres::PostgresNonceStore;
-use cp_server::{Cli, Command, serve, tls::install_ring_provider};
+use cp_server::{Cli, Command, admin, serve, tls::install_ring_provider};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -14,12 +14,14 @@ async fn main() -> Result<()> {
     match cli.command_name() {
         CommandName::Migrate => migrate(cli).await,
         CommandName::Serve => serve(cli.into_serve_config()?).await,
+        CommandName::Admin => admin::run(cli.into_admin_config()?).await,
     }
 }
 
 enum CommandName {
     Migrate,
     Serve,
+    Admin,
 }
 
 trait CommandNameExt {
@@ -31,6 +33,11 @@ impl CommandNameExt for Cli {
         match self.command() {
             Command::Migrate(_) => CommandName::Migrate,
             Command::Serve(_) => CommandName::Serve,
+            Command::Tenant(_)
+            | Command::Runner(_)
+            | Command::Certificate(_)
+            | Command::Binding(_)
+            | Command::Grant(_) => CommandName::Admin,
         }
     }
 }

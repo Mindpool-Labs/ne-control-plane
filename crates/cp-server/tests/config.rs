@@ -8,7 +8,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use clap::Parser;
-use cp_server::{Cli, Readiness, TransitMode, probe_router};
+use cp_server::{Cli, Readiness, probe_router};
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
@@ -16,6 +16,7 @@ fn full_test_cli() -> Cli {
     Cli::try_parse_from([
         "cp-server",
         "serve",
+        "--confirm-no-v1-control-plane-seals",
         "--database-url-file",
         "/db",
         "--transit-token-file",
@@ -40,6 +41,7 @@ fn full_test_cli_with(additional_arguments: &[&str]) -> Cli {
     let mut arguments = vec![
         "cp-server",
         "serve",
+        "--confirm-no-v1-control-plane-seals",
         "--database-url-file",
         "/db",
         "--transit-token-file",
@@ -63,9 +65,262 @@ fn full_test_cli_with(additional_arguments: &[&str]) -> Cli {
 
 #[test]
 fn production_requires_every_secret_path() {
-    let err =
-        Cli::try_parse_from(["cp-server", "serve", "--database-url-file", "/db"]).unwrap_err();
-    assert!(err.to_string().contains("tls"));
+    let err = Cli::try_parse_from([
+        "cp-server",
+        "serve",
+        "--confirm-no-v1-control-plane-seals",
+        "--database-url-file",
+        "/db",
+    ])
+    .unwrap()
+    .into_serve_config()
+    .unwrap_err();
+    assert!(err.to_string().contains("required"));
+}
+
+/// Local administrative commands must have an explicit, non-listening CLI
+/// surface before their durable effects are implemented.
+#[test]
+fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
+    for arguments in [
+        [
+            "cp-server",
+            "tenant",
+            "create",
+            "--database-url-file",
+            "/db",
+            "--tenant-id",
+            "tenant-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "tenant",
+            "disable",
+            "--database-url-file",
+            "/db",
+            "--tenant-id",
+            "tenant-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "runner",
+            "enroll",
+            "--database-url-file",
+            "/db",
+            "--tenant-id",
+            "tenant-1",
+            "--runner-id",
+            "runner-1",
+            "--certificate-file",
+            "/certificate.pem",
+            "--runner-ca-file",
+            "/runner-ca.pem",
+            "--policy-file",
+            "/policy.json",
+            "--evidence-file",
+            "/evidence.json",
+            "--nonce-file",
+            "/nonce",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "runner",
+            "suspend",
+            "--database-url-file",
+            "/db",
+            "--runner-id",
+            "runner-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "runner",
+            "revoke",
+            "--database-url-file",
+            "/db",
+            "--runner-id",
+            "runner-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "certificate",
+            "rotate",
+            "--database-url-file",
+            "/db",
+            "--tenant-id",
+            "tenant-1",
+            "--runner-id",
+            "runner-1",
+            "--certificate-file",
+            "/certificate.pem",
+            "--runner-ca-file",
+            "/runner-ca.pem",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "certificate",
+            "revoke",
+            "--database-url-file",
+            "/db",
+            "--certificate-file",
+            "/certificate.pem",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "binding",
+            "revoke",
+            "--database-url-file",
+            "/db",
+            "--tenant-id",
+            "tenant-1",
+            "--runner-id",
+            "runner-1",
+            "--policy-file",
+            "/policy.json",
+            "--provider",
+            "software",
+            "--identity-sha256",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "grant",
+            "create",
+            "--database-url-file",
+            "/db",
+            "--grant-id",
+            "grant-1",
+            "--tenant-id",
+            "tenant-1",
+            "--runner-id",
+            "runner-1",
+            "--snapshot-id",
+            "snapshot-1",
+            "--destination-workspace-id",
+            "workspace-1",
+            "--not-before",
+            "10",
+            "--expires-at",
+            "20",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "grant",
+            "revoke",
+            "--database-url-file",
+            "/db",
+            "--grant-id",
+            "grant-1",
+        ]
+        .as_slice(),
+    ] {
+        assert!(Cli::try_parse_from(arguments).is_ok(), "{arguments:?}");
+    }
+}
+
+/// The breaking v1 migration must be acknowledged explicitly before a
+/// production server can start.
+#[test]
+fn production_requires_the_no_v1_seal_confirmation() {
+    let error = Cli::try_parse_from([
+        "cp-server",
+        "serve",
+        "--database-url-file",
+        "/db",
+        "--transit-token-file",
+        "/transit-token",
+        "--transit-url",
+        "https://transit.example.test",
+        "--transit-mount",
+        "transit",
+        "--transit-key",
+        "control-plane",
+        "--tls-cert-file",
+        "/tls-cert",
+        "--tls-key-file",
+        "/tls-key",
+        "--runner-ca-file",
+        "/runner-ca",
+    ])
+    .unwrap()
+    .into_serve_config()
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "production requires --confirm-no-v1-control-plane-seals"
+    );
+}
+
+/// Development removes production dependencies, but never removes its local
+/// bearer credential or loopback-only network boundary.
+#[test]
+fn development_requires_a_bearer_file_and_loopback_listeners() {
+    let missing_token = Cli::try_parse_from(["cp-server", "--development", "serve"])
+        .unwrap()
+        .into_serve_config()
+        .unwrap_err();
+    assert_eq!(
+        missing_token.to_string(),
+        "development requires --development-bearer-token-file"
+    );
+
+    let non_loopback = Cli::try_parse_from([
+        "cp-server",
+        "--development",
+        "serve",
+        "--development-bearer-token-file",
+        "/token",
+        "--api-bind",
+        "0.0.0.0:8443",
+    ])
+    .unwrap()
+    .into_serve_config()
+    .unwrap_err();
+    assert_eq!(
+        non_loopback.to_string(),
+        "development listeners must use loopback addresses"
+    );
+}
+
+#[test]
+fn development_bearer_removes_one_final_line_ending_and_rejects_malformed_values() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let valid = directory.path().join("valid-token");
+    let malformed = directory.path().join("malformed-token");
+    std::fs::write(&valid, "development-token-long-enough\r\n").unwrap();
+    std::fs::write(&malformed, "development-token-long-enough\n\n").unwrap();
+
+    let valid_config = Cli::try_parse_from([
+        "cp-server",
+        "--development",
+        "serve",
+        "--development-bearer-token-file",
+        valid.to_str().unwrap(),
+    ])
+    .unwrap()
+    .into_serve_config()
+    .unwrap();
+    assert!(valid_config.development_bearer_token().is_ok());
+
+    let error = Cli::try_parse_from([
+        "cp-server",
+        "--development",
+        "serve",
+        "--development-bearer-token-file",
+        malformed.to_str().unwrap(),
+    ])
+    .unwrap()
+    .into_serve_config()
+    .unwrap_err();
+    assert_eq!(error.to_string(), "development bearer token was invalid");
 }
 
 #[test]
@@ -83,6 +338,7 @@ fn custom_transit_ca_path_propagates_and_is_redacted() {
     let cli = Cli::try_parse_from([
         "cp-server",
         "serve",
+        "--confirm-no-v1-control-plane-seals",
         "--database-url-file",
         "/db",
         "--transit-token-file",
@@ -117,6 +373,7 @@ fn custom_transit_ca_path_is_redacted_from_validation_errors() {
     let err = Cli::try_parse_from([
         "cp-server",
         "serve",
+        "--confirm-no-v1-control-plane-seals",
         "--database-url-file",
         "/db",
         "--transit-token-file",
@@ -148,6 +405,7 @@ fn production_rejects_http_transit() {
     let err = Cli::try_parse_from([
         "cp-server",
         "serve",
+        "--confirm-no-v1-control-plane-seals",
         "--database-url-file",
         "/db",
         "--transit-token-file",
@@ -172,32 +430,22 @@ fn production_rejects_http_transit() {
 }
 
 #[test]
-fn development_allows_only_loopback_http_transit() {
+fn development_uses_no_transit_configuration() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let token_file = directory.path().join("development-token");
+    std::fs::write(&token_file, "development-token-long-enough\n").unwrap();
     let cfg = Cli::try_parse_from([
         "cp-server",
         "--development",
         "serve",
-        "--database-url-file",
-        "/db",
-        "--transit-token-file",
-        "/transit-token",
-        "--transit-url",
-        "http://127.0.0.1:8200",
-        "--transit-mount",
-        "transit",
-        "--transit-key",
-        "control-plane",
-        "--tls-cert-file",
-        "/tls-cert",
-        "--tls-key-file",
-        "/tls-key",
-        "--runner-ca-file",
-        "/runner-ca",
+        "--development-bearer-token-file",
+        token_file.to_str().unwrap(),
     ])
     .unwrap()
     .into_serve_config()
     .unwrap();
-    assert_eq!(cfg.transit_mode, TransitMode::DevelopmentLoopbackHttp);
+    assert!(cfg.is_development());
+    assert!(cfg.transit_config().is_err());
 }
 
 #[test]
