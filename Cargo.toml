@@ -31,14 +31,14 @@ publish = false
 # This is the permitted direction and the reason the control plane is Rust: the
 # audited `verify_against_policy` is linked directly rather than reached through
 # a vendored WASM artifact. Pin by rev; bump deliberately.
-ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "eeed30b4cecf672ea02961de567ea63d6b749a63" }
+ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "1fd805dc1c49fec900243f3059718baab497a4b4" }
 
 # Sealed-snapshot DEK wrap/unwrap (AES-256-GCM + AAD binding to snapshot_id /
 # manifest hash / policy hash). `default-features = false` is load-bearing:
 # ne-seal's default `orchestration` feature pulls in tokio+reqwest for its
 # HTTP *client* path, which the control plane (the server) does not need —
 # only the ungated `kek` and `types` modules are consumed here.
-ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "eeed30b4cecf672ea02961de567ea63d6b749a63", default-features = false }
+ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "1fd805dc1c49fec900243f3059718baab497a4b4", default-features = false }
 
 # Async runtime.
 tokio = { version = "1.43", features = ["full"] }

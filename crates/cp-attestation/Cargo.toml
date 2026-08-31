@@ -21,12 +21,19 @@ thiserror = { workspace = true }
 # `validate_policy_anchor` rebuilds a `VerifyingKey` from the policy's pinned
 # signer bytes, mirroring what the gate does at release time.
 ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # Needed only to construct a `TrustAnchor::Software` and a signing identity in
 # tests: ne-attestation takes `&ed25519_dalek::VerifyingKey` but does not
 # re-export the type, so consumers name the crate themselves.
+base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+p384 = "0.13"
+rsa = "0.9"
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

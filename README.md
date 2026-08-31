@@ -1,23 +1,33 @@
 # NeuronEdge Enclave Control Plane
 
-This private BSL-1.1 repository contains the pre-GA control plane for
-attestation-gated sealed-key release. It is not a GA product or a public
+This private BSL-1.1 repository contains the verified pre-GA runner-enrollment
+and key-release slice. It is not a full control-plane GA product or a public
 distribution.
 
 ## Implemented slice
 
 The current key-release service has these production-shaped controls:
 
-- Native runner mTLS. The API accepts a runner only when its client
-  certificate chains to the configured runner CA.
+- Native runner mTLS and verified enrollment. The API accepts a runner only
+  when its client certificate chains to the configured runner CA and its exact
+  leaf fingerprint maps to an active enrolled identity and policy binding.
 - PostgreSQL replay protection. An attestation nonce is claimed atomically and
   remains spent until its expiry.
-- An OpenBao-verified Transit backend. The service uses Transit to wrap and
-  unwrap data-encryption keys with the authenticated snapshot binding.
+- Immutable snapshot bindings and same-runner restore grants. Wrap and release
+  require the tenant, runner, workspace, snapshot, and policy records to match.
+- Ordered lifecycle revocation. Tenant, runner, certificate, policy binding,
+  and grant changes take effect before a subsequent key release can proceed.
+- An external KMS reference proof. The service uses HTTPS OpenBao Transit to
+  wrap and unwrap data-encryption keys with the authenticated snapshot binding.
+  OpenBao is the verified reference, not a required product dependency.
 
 The service has no fleet control, audit aggregation, policy authoring, evidence
 export, operator authentication or UI, or high availability. These functions
 are explicitly absent from this pre-GA slice.
+
+The mTLS certificate maps to an enrolled verified identity. It does not prove
+that the TLS private key is physically inside a TEE, prevent a deliberate relay
+by that enrolled identity, or attest the complete guest-code image.
 
 ## Licensing
 
@@ -55,17 +65,63 @@ these paths:
 
 | Purpose | Example path |
 | --- | --- |
-| PostgreSQL URL | `/run/secrets/database-url` |
+| Serving PostgreSQL URL | `/run/secrets/database-url` |
+| Migration and lifecycle PostgreSQL URL | `/run/secrets/admin-database-url` |
 | Transit token | `/run/secrets/transit-token` |
 | Transit CA bundle | `/run/secrets/transit-ca.pem` |
 | API server certificate | `/run/secrets/server-cert.pem` |
 | API server private key | `/run/secrets/server-key.pem` |
 | Runner CA bundle | `/run/secrets/runner-ca.pem` |
 
-Run migrations with the database URL file:
+Bootstrap two capability roles once: `cp_server_runtime` is a NOLOGIN,
+non-superuser capability role; `cp_control_plane_owner` is a separate NOLOGIN
+function owner. The migrator is a member of the owner role. Create a separate
+LOGIN role that is a member of `cp_server_runtime` for `serve`. Do not use the
+serving login for migrations or lifecycle administration. Mount URL and token
+files read-only, with mode `0400` or stricter, and rotate each login/token by
+atomically replacing its mounted file.
+The migration login must control the application schema and be a member of
+`cp_control_plane_owner`; it does not need `CREATEROLE` after the two
+capability roles are pre-provisioned.
+
+Use these exact capability-role attributes. The migration rejects a
+pre-existing capability role with a privileged parent, target-database direct
+privilege, or target-schema object ownership instead of changing it.
+
+```sql
+CREATE ROLE cp_server_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE cp_control_plane_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT cp_control_plane_owner TO migration_login;
+GRANT cp_server_runtime TO serving_login;
+REVOKE CREATE ON SCHEMA app_schema FROM PUBLIC;
+```
+
+Before migration, verify that `PUBLIC` has no `CREATE` privilege on the
+application schema. The migration rejects that state rather than changing it:
+
+```sql
+SELECT NOT EXISTS (
+  SELECT 1
+  FROM pg_namespace AS n
+  CROSS JOIN LATERAL aclexplode(n.nspacl) AS acl
+  WHERE n.nspname = 'app_schema'
+    AND acl.grantee = 0
+    AND acl.privilege_type = 'CREATE'
+);
+```
+
+Capability-role grants are cluster-global and accumulate for each application
+schema that uses these fixed role names. Deploy one production application
+schema per database/role pair until deployment-specific capability-role names
+are available. Each constrained snapshot-recording function remains static and
+schema-qualified to its own creation schema.
+
+Run migrations with the administrative URL file:
 
 ```sh
-cp-server migrate --database-url-file /run/secrets/database-url
+cp-server migrate --admin-database-url-file /run/secrets/admin-database-url
 ```
 
 Start the mTLS API and the separate probe listener with the same mounted files:
@@ -80,7 +136,8 @@ cp-server serve \
   --transit-key ne-snapshot-kek \
   --tls-cert-file /run/secrets/server-cert.pem \
   --tls-key-file /run/secrets/server-key.pem \
-  --runner-ca-file /run/secrets/runner-ca.pem
+  --runner-ca-file /run/secrets/runner-ca.pem \
+  --confirm-no-v1-control-plane-seals
 ```
 
 The mTLS API listener defaults to `0.0.0.0:8443`. The plaintext probe listener
@@ -91,6 +148,51 @@ Transit readiness state; a probe request does not call either dependency.
 Use a least-privilege Transit token policy. It needs only `update` permission
 on `transit/encrypt/ne-snapshot-kek` and `transit/decrypt/ne-snapshot-kek`. Do
 not grant key administration, listing, or broad Transit access.
+
+### Upgrade from v1 control-plane seals
+
+Production serves only v2 key-release endpoints. The required
+`--confirm-no-v1-control-plane-seals` flag records that the operator has
+completed the v1 cutover. Before the upgrade, use the old build with each
+snapshot's original policy and runtime context to restore every v1
+control-plane seal. Reseal the recovered snapshot with v2 and verify recovery
+through the v2 client. Start the new build with the confirmation flag only
+after every required v1 snapshot has completed this procedure. The service
+does not automatically unwrap or migrate a v1 seal.
+
+## API and lifecycle administration
+
+Production exposes `POST /v2/seal/wrap-dek` and
+`POST /v2/seal/release-dek`. It exposes no v1 key-release route. The explicit
+development migration mode uses an ephemeral development authorizer and a
+loopback-only listener; it is not a production fallback.
+
+The local, non-listening administrative commands manage the durable
+authorization records:
+
+- `tenant create` and `tenant disable`
+- `runner enroll`, `runner suspend`, `runner activate`, and `runner revoke`
+- `runner attestation bind` for a freshly verified replacement identity
+- `certificate rotate` and `certificate revoke`
+- `binding revoke`
+- `grant create` and `grant revoke`
+
+Enrollment validates the configured runner CA chain, stores an exact leaf
+certificate fingerprint, parses strict policy and evidence inputs, checks an
+exact nonce, and verifies the runner identity before one atomic database write.
+It does not persist the PEM input, evidence, nonce, bearer token, or a private
+key. Lifecycle commands report a stable affected identifier and final state;
+they do not print secret material or a complete certificate fingerprint.
+Use `--admin-database-url-file /run/secrets/admin-database-url` for every
+lifecycle command. The serving command accepts only `--database-url-file`.
+
+Release verifies the mTLS principal, evidence, durable authorization, immutable
+snapshot binding, and restore grant before it claims the nonce or calls the
+KMS. An authentication, evidence, authorization, binding, grant, or replay
+denial at that stage does not spend a nonce and does not unwrap a key. After a
+successful claim, the nonce is spent before KMS unwrap. An unwrap error or
+KMS-side authentication failure also leaves that nonce spent, so a retry needs
+fresh evidence and a fresh nonce.
 
 ## Image and checks
 
@@ -107,7 +209,11 @@ sh scripts/test-integration.sh
 
 The script creates short-lived PostgreSQL and OpenBao credentials, masks them
 in GitHub Actions, and removes its scoped containers and temporary files when
-it exits.
+it exits. It proves the v2 mTLS path, restart durability, denied release after
+revocation on a retained TLS connection, KMS and PostgreSQL outage atomicity,
+and one immutable binding winner under a controlled race. This is local,
+production-shaped evidence, not a full control-plane GA or a production
+deployment validation.
 
 ## Related repositories
 

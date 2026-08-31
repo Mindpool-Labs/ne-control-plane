@@ -164,7 +164,7 @@ impl<'a> BindingContext<'a> {
 ///
 /// Deliberately not `ne_seal::types::DekEnvelope`. That type carries a third
 /// field, `kek_provider`, which never crosses the control plane's wire in
-/// either direction — the `/v1/seal/wrap-dek` response is
+/// either direction — the `/v2/seal/wrap-dek` response is
 /// `{wrapped_dek_b64, wrap_nonce_b64}` and the runtime stamps the provider
 /// itself in `ne_seal::orchestration`. Returning `DekEnvelope` would force
 /// `cp-api` to invent a value for a field nothing reads.

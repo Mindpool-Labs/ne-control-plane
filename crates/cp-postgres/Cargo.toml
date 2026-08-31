@@ -11,11 +11,22 @@ publish.workspace = true
 
 [dependencies]
 cp-api = { path = "../cp-api" }
+cp-attestation = { path = "../cp-attestation" }
 sqlx = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+ne-attestation = { workspace = true }
+ed25519-dalek = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+p384 = "0.13"
+rsa = "0.9"
+sha2 = { workspace = true }
 
 [lints]
 workspace = true
