@@ -15,17 +15,13 @@ services:
 
   openbao:
     image: openbao/openbao:2.6.2@sha256:11fd73a2102cda9c55d5d881a8c3210303146a7ec1e8ac76f526e175c6d24641
-    command: server -dev -dev-root-token-id=${OPENBAO_TEST_ROOT_TOKEN:?set at test runtime}
-    environment:
-      BAO_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+    command: server -config=/openbao/config.hcl
     cap_add:
       - IPC_LOCK
     ports:
       - "127.0.0.1::8200"
     volumes:
       - ./openbao-policy.hcl:/integration/openbao-policy.hcl:ro
-    healthcheck:
-      test: ["CMD-SHELL", "BAO_ADDR=http://127.0.0.1:8200 bao status >/dev/null"]
-      interval: 2s
-      timeout: 2s
-      retries: 15
+      - ${OPENBAO_TLS_DIR:?set at test runtime}:/openbao/tls:ro
+      - ${OPENBAO_CONFIG_FILE:?set at test runtime}:/openbao/config.hcl:ro
+      - ${OPENBAO_AUDIT_DIR:?set at test runtime}:/openbao/audit

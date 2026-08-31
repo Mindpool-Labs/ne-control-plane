@@ -35,6 +35,7 @@ use axum::response::{IntoResponse, Response};
 use cp_attestation::GateError;
 use cp_kms::KmsError;
 
+use crate::authorization::AuthorizationError;
 use crate::replay::NonceStoreError;
 
 /// The error body carried by every response this crate's handlers produce.
@@ -76,6 +77,10 @@ pub enum ApiError {
     #[error("{0}")]
     Denied(String),
 
+    /// An immutable same-tenant snapshot binding differs. 409.
+    #[error("{0}")]
+    Conflict(String),
+
     /// Something inside the control plane failed. 500. The message is
     /// logged, never returned, so an internal string cannot reach the wire.
     #[error("{0}")]
@@ -95,6 +100,7 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Denied(_) => StatusCode::FORBIDDEN,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -106,7 +112,7 @@ impl ApiError {
     /// the caller can do nothing with it, and it may name internal state.
     fn client_reason(&self) -> String {
         match self {
-            Self::BadRequest(m) | Self::Denied(m) => m.clone(),
+            Self::BadRequest(m) | Self::Denied(m) | Self::Conflict(m) => m.clone(),
             Self::Unauthorized => "unauthorized".to_owned(),
             Self::Internal(_) => "internal error".to_owned(),
             Self::Unavailable(_) => "service unavailable".to_owned(),
@@ -125,7 +131,7 @@ impl IntoResponse for ApiError {
                 detail = %sanitized_log_detail(detail),
                 "key-release dependency unavailable"
             ),
-            Self::BadRequest(_) | Self::Unauthorized | Self::Denied(_) => {}
+            Self::BadRequest(_) | Self::Unauthorized | Self::Denied(_) | Self::Conflict(_) => {}
         }
         (
             self.status(),
@@ -197,11 +203,41 @@ impl From<NonceStoreError> for ApiError {
     }
 }
 
+impl From<AuthorizationError> for ApiError {
+    fn from(error: AuthorizationError) -> Self {
+        match error {
+            AuthorizationError::RunnerNotAuthorized => {
+                Self::Denied("runner_not_authorized".to_owned())
+            }
+            AuthorizationError::TenantNotAuthorized => {
+                Self::Denied("tenant_not_authorized".to_owned())
+            }
+            AuthorizationError::PolicyNotAuthorized => {
+                Self::Denied("policy_not_authorized".to_owned())
+            }
+            AuthorizationError::SnapshotNotAuthorized => {
+                Self::Denied("snapshot_not_authorized".to_owned())
+            }
+            AuthorizationError::RestoreNotAuthorized => {
+                Self::Denied("restore_not_authorized".to_owned())
+            }
+            AuthorizationError::SnapshotBindingConflict => {
+                Self::Conflict("snapshot_binding_conflict".to_owned())
+            }
+            AuthorizationError::Unavailable => Self::Unavailable("authorization store".to_owned()),
+            AuthorizationError::InvalidInput => {
+                Self::BadRequest("invalid authorization input".to_owned())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::ApiError;
+    use crate::authorization::AuthorizationError;
     use crate::replay::NonceStoreError;
     use axum::http::StatusCode;
     use cp_attestation::{FailReason, GateError};
@@ -250,6 +286,54 @@ mod tests {
         assert_eq!(
             ApiError::from(KmsError::Unavailable("vault timeout".to_owned())).status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn durable_authorization_classes_have_stable_http_outcomes() {
+        for (error, status, reason) in [
+            (
+                AuthorizationError::RunnerNotAuthorized,
+                StatusCode::FORBIDDEN,
+                "runner_not_authorized",
+            ),
+            (
+                AuthorizationError::TenantNotAuthorized,
+                StatusCode::FORBIDDEN,
+                "tenant_not_authorized",
+            ),
+            (
+                AuthorizationError::PolicyNotAuthorized,
+                StatusCode::FORBIDDEN,
+                "policy_not_authorized",
+            ),
+            (
+                AuthorizationError::SnapshotNotAuthorized,
+                StatusCode::FORBIDDEN,
+                "snapshot_not_authorized",
+            ),
+            (
+                AuthorizationError::RestoreNotAuthorized,
+                StatusCode::FORBIDDEN,
+                "restore_not_authorized",
+            ),
+            (
+                AuthorizationError::SnapshotBindingConflict,
+                StatusCode::CONFLICT,
+                "snapshot_binding_conflict",
+            ),
+        ] {
+            let mapped = ApiError::from(error);
+            assert_eq!(mapped.status(), status);
+            assert_eq!(mapped.client_reason(), reason);
+        }
+        assert_eq!(
+            ApiError::from(AuthorizationError::Unavailable).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            ApiError::from(AuthorizationError::InvalidInput).status(),
+            StatusCode::BAD_REQUEST
         );
     }
 

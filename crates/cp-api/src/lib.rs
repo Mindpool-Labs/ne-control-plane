@@ -32,6 +32,7 @@
 //! production cloud KMS path is implemented.
 
 pub mod auth;
+pub mod authorization;
 pub mod error;
 pub mod replay;
 pub mod seal;
@@ -52,7 +53,17 @@ pub use state::AppState;
 /// room to spare.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 
-/// Build the key-release router.
+/// Route exposure mode for the key-release API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouterMode {
+    /// Production exposes the durable-authorization v2 API only.
+    #[default]
+    Production,
+    /// Explicit migration-test mode also exposes v1 aliases.
+    DevelopmentMigration,
+}
+
+/// Build the production key-release router.
 ///
 /// # Why authentication is not a middleware layer
 ///
@@ -63,9 +74,26 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 /// was well-formed, which is a shape oracle and not a secret, and
 /// [`MAX_BODY_BYTES`] bounds the work it can cause.
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/v1/seal/wrap-dek", post(seal::wrap_dek))
-        .route("/v1/seal/release-dek", post(seal::release_dek))
+    router_with_mode(state, RouterMode::Production)
+}
+
+/// Build the key-release router for an explicit exposure mode.
+pub fn router_with_mode(state: AppState, mode: RouterMode) -> Router {
+    // v1 has no durable authorization contract. A caller may opt into its
+    // aliases only when the state itself is development-authenticated; an
+    // accidental migration-mode flag cannot widen an mTLS production router.
+    let expose_v1 = mode == RouterMode::DevelopmentMigration && state.auth.is_development();
+    let router = Router::new()
+        .route("/v2/seal/wrap-dek", post(seal::wrap_dek))
+        .route("/v2/seal/release-dek", post(seal::release_dek));
+    let router = if expose_v1 {
+        router
+            .route("/v1/seal/wrap-dek", post(seal::wrap_dek))
+            .route("/v1/seal/release-dek", post(seal::release_dek))
+    } else {
+        router
+    };
+    router
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .with_state(state)
 }

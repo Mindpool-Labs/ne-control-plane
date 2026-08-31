@@ -19,14 +19,10 @@
 //! [`NonceStore::claim`] takes `expires_at`, not a TTL. That signature is
 //! deliberate and it is load-bearing.
 //!
-//! The attestation gate accepts evidence while `|now - issued_at| <=
-//! freshness` — a window anchored at `issued_at` and **symmetric**, so it is
-//! `2 * freshness` wide. A retention computed as `claim_instant + freshness`
-//! is anchored at the wrong point and is half the width it needs to be.
-//! Whenever the first claim lands before `issued_at` — which is exactly the
-//! negative clock skew the symmetric check exists to tolerate — the record
-//! expires while the evidence is still acceptable, and the same blob releases
-//! the DEK twice.
+//! The caller computes retention from the evidence issue time and the policy's
+//! freshness window. A nonce record must remain until the gate's final
+//! accepted instant; `now + freshness` would instead shorten the record for
+//! evidence issued in the past.
 //!
 //! Making the caller supply the absolute instant at which the evidence stops
 //! being acceptable removes the chance to get that arithmetic wrong here. See
@@ -96,9 +92,8 @@ struct Records {
 ///
 /// Correct for a single-replica deployment and for tests. It is **not**
 /// correct across replicas: two control-plane processes hold independent maps,
-/// so the same evidence can be spent once against each. The Postgres-backed
-/// persistent atomic store is what makes this safe horizontally, and
-/// it is not written yet. Do not put this behind a load balancer.
+/// so the same evidence can be spent once against each. Production uses the
+/// durable PostgreSQL-backed atomic store for cross-process replay control.
 #[derive(Debug)]
 pub struct InMemoryNonceStore {
     records: Mutex<Records>,

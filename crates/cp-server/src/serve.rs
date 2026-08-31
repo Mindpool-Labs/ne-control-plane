@@ -10,15 +10,21 @@ use axum::{
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
 };
-use cp_api::{AppState, auth::AuthMode, replay::NonceStore};
-use cp_kms::{KmsBackend, TransitKmsBackend};
-use cp_postgres::PostgresNonceStore;
+use cp_api::{
+    AppState, RouterMode,
+    auth::AuthMode,
+    authorization::InMemoryDevelopmentAuthorizer,
+    replay::{InMemoryNonceStore, NonceStore},
+};
+use cp_kms::{KmsBackend, SoftwareKmsBackend, TransitKmsBackend};
+use cp_postgres::{PostgresAuthorizationStore, PostgresNonceStore};
 use hyper::server::conn::http1::Builder as Http1Builder;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::{GracefulShutdown, Watcher},
     service::TowerToHyperService,
 };
+use rand::RngCore as _;
 use rustls::ServerConfig;
 use sqlx::postgres::PgPoolOptions;
 use tokio::{
@@ -27,6 +33,7 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
+use zeroize::Zeroizing;
 
 use crate::{
     Readiness, ServeConfig, build_server_tls, probe_router,
@@ -45,13 +52,17 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Returns a sanitized error when a required dependency, TLS configuration, or
 /// listener is unavailable.
 pub async fn serve(config: ServeConfig) -> Result<()> {
+    if config.is_development() {
+        return serve_development(config).await;
+    }
     install_ring_provider()?;
     let database_url = config.database_url()?;
     let pool = postgres_pool_options(config.database_acquire_timeout, config.database_pool_max)
         .connect(&database_url)
         .await
         .map_err(initial_pool_connect_error)?;
-    let store = PostgresNonceStore::new(pool);
+    let store = PostgresNonceStore::new(pool.clone());
+    let authorizer = PostgresAuthorizationStore::new(pool);
     store
         .schema_is_current()
         .await
@@ -72,10 +83,11 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
 
     let kms: Arc<dyn KmsBackend> = transit.clone();
     let nonces: Arc<dyn NonceStore> = Arc::new(store.clone());
-    let app = cp_api::router(AppState::new(
+    let app = cp_api::router(AppState::with_authorizer(
         kms,
         nonces,
         AuthMode::MutualTls,
+        Arc::new(authorizer),
         Arc::new(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -87,9 +99,9 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
     let app = apply_request_limits(app, config.concurrency_limit, config.request_timeout);
 
     let tls = build_server_tls(
-        config.tls_certificate_file(),
-        config.tls_key_file(),
-        config.runner_ca_file(),
+        config.tls_certificate_file()?,
+        config.tls_key_file()?,
+        config.runner_ca_file()?,
     )?;
     let api_listener = TcpListener::bind(config.api_bind)
         .await
@@ -129,6 +141,79 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
     });
 
     supervise(shutdown_signal(), shutdown_tx, api, probes, checker).await
+}
+
+/// Start explicit loopback-only development mode with entirely ephemeral
+/// authorization, replay, and software-KMS state.
+async fn serve_development(config: ServeConfig) -> Result<()> {
+    let app = development_router(&config)?;
+    let app = apply_request_limits(app, config.concurrency_limit, config.request_timeout);
+    let api_listener = TcpListener::bind(config.api_bind)
+        .await
+        .map_err(|_| anyhow!("API listener was unavailable"))?;
+    let probe_listener = TcpListener::bind(config.probe_bind)
+        .await
+        .map_err(|_| anyhow!("probe listener was unavailable"))?;
+    let readiness = Readiness::default();
+    readiness.publish(true, true);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let api_shutdown = shutdown_rx.clone();
+    let api = tokio::spawn(async move {
+        axum::serve(api_listener, app)
+            .with_graceful_shutdown(wait_for_shutdown(api_shutdown))
+            .await
+            .map_err(|_| anyhow!("API listener failed"))
+    });
+    let probes = tokio::spawn(serve_probes(
+        probe_listener,
+        readiness,
+        wait_for_shutdown(shutdown_rx.clone()),
+    ));
+    let checker = tokio::spawn(async move {
+        wait_for_shutdown(shutdown_rx).await;
+        Ok(())
+    });
+    supervise(shutdown_signal(), shutdown_tx, api, probes, checker).await
+}
+
+/// Build a fresh ephemeral development router.
+///
+/// Constructing this twice deliberately creates independent key, nonce, and
+/// authorization state; a restart cannot retain a development seal.
+pub fn development_router(config: &ServeConfig) -> Result<Router> {
+    let mode = if config.development_v1_migration() {
+        RouterMode::DevelopmentMigration
+    } else {
+        RouterMode::Production
+    };
+    Ok(cp_api::router_with_mode(development_state(config)?, mode))
+}
+
+/// Build fresh development API state without retaining any prior process state.
+///
+/// This is separate from router construction so the restart boundary remains
+/// directly testable without a network listener.
+pub fn development_state(config: &ServeConfig) -> Result<AppState> {
+    if !config.is_development() {
+        return Err(anyhow!(
+            "development state requires development configuration"
+        ));
+    }
+    let mut key = Zeroizing::new([0_u8; 32]);
+    rand::rngs::OsRng.fill_bytes(&mut *key);
+    Ok(AppState::with_authorizer(
+        Arc::new(SoftwareKmsBackend::new(key)),
+        Arc::new(InMemoryNonceStore::new()),
+        AuthMode::DevelopmentBearer(config.development_bearer_token()?),
+        Arc::new(InMemoryDevelopmentAuthorizer::new()),
+        Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+                })
+        }),
+    ))
 }
 
 fn postgres_pool_options(acquire_timeout: Duration, max_connections: u32) -> PgPoolOptions {
@@ -479,10 +564,15 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::{
-        apply_request_limits, postgres_pool_options, run_readiness_cycle, sqlx_startup_error_class,
-        supervise,
+        apply_request_limits, development_state, postgres_pool_options, run_readiness_cycle,
+        sqlx_startup_error_class, supervise,
     };
-    use crate::Readiness;
+    use crate::{Cli, Readiness};
+    use clap::Parser as _;
+    use cp_api::{
+        auth::authenticate_request,
+        authorization::{NewSnapshotBinding, SnapshotId, WorkspaceId},
+    };
 
     #[tokio::test]
     async fn outer_timeout_covers_concurrency_admission() {
@@ -525,6 +615,78 @@ mod tests {
             .await
             .expect("first task must not panic")
             .expect("router must remain infallible");
+    }
+
+    /// A development restart must recreate—not reuse—the in-memory durable
+    /// authorization state that guards wrap and release operations.
+    #[tokio::test]
+    async fn development_state_factory_loses_snapshot_bindings_on_restart() {
+        let directory = tempfile::TempDir::new().expect("temporary token directory");
+        let token_file = directory.path().join("development-token");
+        std::fs::write(&token_file, "development-token-long-enough\n")
+            .expect("write development token");
+        let config = Cli::try_parse_from([
+            "cp-server",
+            "--development",
+            "serve",
+            "--development-bearer-token-file",
+            token_file.to_str().expect("UTF-8 temporary path"),
+        ])
+        .expect("parse development configuration")
+        .into_serve_config()
+        .expect("validate development configuration");
+        let first = development_state(&config).expect("build first development state");
+        let principal = authenticate_request(
+            &first.auth,
+            None,
+            Some("Bearer development-token-long-enough"),
+        )
+        .expect("authenticate development principal");
+        let runner = first
+            .authorizer
+            .resolve_active_runner(&principal, 10)
+            .await
+            .expect("resolve development runner");
+        let policy = [0x51; 32];
+        let first_binding = NewSnapshotBinding::new(
+            SnapshotId::new("snapshot-restart").expect("valid snapshot"),
+            WorkspaceId::new("workspace-restart").expect("valid workspace"),
+            [0x52; 32],
+            policy,
+        );
+        first
+            .authorizer
+            .require_policy_binding(&runner, &policy, 10)
+            .await
+            .expect("development policy exists");
+        first
+            .authorizer
+            .record_snapshot_binding(&runner, &first_binding, 10)
+            .await
+            .expect("record first snapshot binding");
+
+        let second = development_state(&config).expect("build restarted development state");
+        let runner = second
+            .authorizer
+            .resolve_active_runner(&principal, 11)
+            .await
+            .expect("resolve restarted development runner");
+        let second_binding = NewSnapshotBinding::new(
+            SnapshotId::new("snapshot-restart").expect("valid snapshot"),
+            WorkspaceId::new("workspace-restart").expect("valid workspace"),
+            [0x53; 32],
+            policy,
+        );
+        second
+            .authorizer
+            .require_policy_binding(&runner, &policy, 11)
+            .await
+            .expect("restarted development policy exists");
+        second
+            .authorizer
+            .record_snapshot_binding(&runner, &second_binding, 11)
+            .await
+            .expect("restarted state has no prior snapshot binding");
     }
 
     #[test]
