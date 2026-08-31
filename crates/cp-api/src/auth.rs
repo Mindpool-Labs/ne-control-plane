@@ -39,6 +39,21 @@ impl ClientPrincipal {
         }
     }
 
+    /// Return the certificate fingerprint supplied by validated mutual TLS.
+    #[must_use]
+    pub const fn certificate_sha256(&self) -> Option<[u8; 32]> {
+        match self.origin {
+            PrincipalOrigin::Certificate { certificate_sha256 } => Some(certificate_sha256),
+            PrincipalOrigin::Development => None,
+        }
+    }
+
+    /// Return whether this is the fixed development bearer principal.
+    #[must_use]
+    pub const fn is_development(&self) -> bool {
+        matches!(self.origin, PrincipalOrigin::Development)
+    }
+
     const fn development() -> Self {
         Self {
             origin: PrincipalOrigin::Development,
@@ -261,5 +276,16 @@ mod tests {
 
         assert!(rendered.contains("abababab"), "{rendered}");
         assert!(!rendered.contains(&"ab".repeat(32)), "{rendered}");
+    }
+
+    #[test]
+    fn principal_accessors_expose_only_the_principal_kind_and_copy_of_fingerprint() {
+        let certificate = ClientPrincipal::from_fingerprint([0xabu8; 32]);
+        let development = ClientPrincipal::development();
+
+        assert_eq!(certificate.certificate_sha256(), Some([0xabu8; 32]));
+        assert!(!certificate.is_development());
+        assert_eq!(development.certificate_sha256(), None);
+        assert!(development.is_development());
     }
 }

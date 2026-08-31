@@ -424,6 +424,9 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "cp-api",
+ "cp-attestation",
+ "ed25519-dalek",
+ "ne-attestation",
  "sha2 0.10.9",
  "sqlx",
  "thiserror 1.0.69",

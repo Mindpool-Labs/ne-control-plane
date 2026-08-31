@@ -32,6 +32,7 @@
 //! production cloud KMS path is implemented.
 
 pub mod auth;
+pub mod authorization;
 pub mod error;
 pub mod replay;
 pub mod seal;
