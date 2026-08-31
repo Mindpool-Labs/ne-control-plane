@@ -100,6 +100,251 @@ async fn migrated_pool() -> PgPool {
     pool
 }
 
+/// Global capability roles are shared by every database schema, while the
+/// authorization tables and constrained recorder remain schema-local. This
+/// models the parallel isolated schemas used by the all-targets test suite.
+#[tokio::test]
+async fn isolated_schemas_migrate_concurrently_and_keep_authorization_state_separate() {
+    let database_url = test_database_url();
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let first_schema = format!("cp_authorization_parallel_{started_at}_first");
+    let second_schema = format!("cp_authorization_parallel_{started_at}_second");
+    let admin = PgPool::connect(&database_url)
+        .await
+        .expect("connect test database");
+    for schema in [&first_schema, &second_schema] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&admin)
+            .await
+            .expect("create isolated schema");
+    }
+    let separator = if database_url.contains('?') { '&' } else { '?' };
+    let first_url = format!("{database_url}{separator}options%5Bsearch_path%5D={first_schema}");
+    let second_url = format!("{database_url}{separator}options%5Bsearch_path%5D={second_schema}");
+    let (first, second) = tokio::join!(
+        async {
+            let pool = PgPool::connect(&first_url)
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+            let store = PostgresAuthorizationStore::new(pool.clone());
+            store.migrate().await?;
+            Ok::<_, AuthorizationError>((store, pool))
+        },
+        async {
+            let pool = PgPool::connect(&second_url)
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+            let store = PostgresAuthorizationStore::new(pool.clone());
+            store.migrate().await?;
+            Ok::<_, AuthorizationError>((store, pool))
+        }
+    );
+    assert!(
+        first.is_ok(),
+        "first isolated schema must migrate: {first:?}"
+    );
+    assert!(
+        second.is_ok(),
+        "second isolated schema must migrate: {second:?}"
+    );
+    let (first_store, first_pool) = first.expect("first migration result");
+    let (second_store, second_pool) = second.expect("second migration result");
+    for ((pool, schema), other_schema) in [
+        ((&first_pool, &first_schema), &second_schema),
+        ((&second_pool, &second_schema), &first_schema),
+    ] {
+        let runtime_can_execute: bool = sqlx::query_scalar(
+            "SELECT pg_catalog.has_function_privilege('cp_server_runtime', p.oid, 'EXECUTE') \
+             FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = $1 AND p.proname = 'cp_record_snapshot_binding'",
+        )
+        .bind(schema)
+        .fetch_one(pool)
+        .await
+        .expect("inspect schema-local recorder privilege");
+        assert!(
+            runtime_can_execute,
+            "runtime role has the cluster-global accumulated EXECUTE grant for {schema}'s recorder"
+        );
+        let recorder_is_schema_static: bool = sqlx::query_scalar(
+            "SELECT pg_catalog.pg_get_functiondef(p.oid) LIKE '%' || pg_catalog.format('%I.snapshot_bindings', $1) || '%' \
+             AND pg_catalog.pg_get_functiondef(p.oid) NOT LIKE '%' || pg_catalog.format('%I.snapshot_bindings', $2) || '%' \
+             FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = $1 AND p.proname = 'cp_record_snapshot_binding'",
+        )
+        .bind(schema)
+        .bind(other_schema)
+        .fetch_one(pool)
+        .await
+        .expect("inspect schema-qualified recorder body");
+        assert!(
+            recorder_is_schema_static,
+            "{schema}'s constrained recorder can mutate only its creation schema"
+        );
+    }
+    let tenant = TenantId::new("tenant-isolated-schema").expect("valid tenant");
+    first_store
+        .create_tenant(&tenant, NOW)
+        .await
+        .expect("first schema accepts tenant");
+    second_store
+        .create_tenant(&tenant, NOW)
+        .await
+        .expect("second schema accepts the same tenant id");
+    let first_count: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM tenants")
+        .fetch_one(&first_pool)
+        .await
+        .expect("count first schema tenants");
+    let second_count: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM tenants")
+        .fetch_one(&second_pool)
+        .await
+        .expect("count second schema tenants");
+    assert_eq!(first_count, 1);
+    assert_eq!(second_count, 1);
+    first_pool.close().await;
+    second_pool.close().await;
+    for schema in [&first_schema, &second_schema] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA \"{schema}\" CASCADE"
+        )))
+        .execute(&admin)
+        .await
+        .expect("drop isolated schema");
+    }
+}
+
+#[tokio::test]
+async fn preprovisioned_no_createrole_member_migrates_without_leaving_owner_schema_create() {
+    let database_url = test_database_url();
+    let unique = NEXT_VALUE.fetch_add(1, Ordering::Relaxed);
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is after the Unix epoch")
+        .as_nanos();
+    let role = format!("cp_migration_member_{started_at}_{unique}");
+    let probe_role = format!("cp_owner_probe_{started_at}_{unique}");
+    let schema = format!("cp_authorization_member_{started_at}_{unique}");
+    let admin = PgPool::connect(&database_url)
+        .await
+        .expect("connect role-test administrator");
+    // This administrator step models the documented one-time capability-role
+    // bootstrap. The login below deliberately lacks CREATEROLE.
+    sqlx::query(
+        "DO $$ BEGIN \
+         IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cp_server_runtime') THEN \
+             CREATE ROLE cp_server_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; \
+         END IF; \
+         IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') THEN \
+             CREATE ROLE cp_control_plane_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; \
+         END IF; \
+         END $$",
+    )
+    .execute(&admin)
+    .await
+    .expect("preprovision safe capability roles");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE \"{role}\" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD 'local_test_only_member'"
+    )))
+    .execute(&admin)
+    .await
+    .expect("create non-CREATEROLE migration member");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE \"{probe_role}\" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD 'local_test_only_owner_probe'"
+    )))
+    .execute(&admin)
+    .await
+    .expect("create unprivileged owner probe");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT cp_control_plane_owner TO \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("grant owner membership");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT cp_control_plane_owner TO \"{probe_role}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("grant owner membership to unprivileged probe");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{schema}\" AUTHORIZATION \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("grant owner membership and create member schema");
+
+    let (_, authority) = database_url
+        .split_once("://")
+        .expect("test database URL has a scheme");
+    let (_, host_and_path) = authority
+        .split_once('@')
+        .expect("test database URL has login authority");
+    let separator = if host_and_path.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let member_url = format!(
+        "postgresql://{role}:local_test_only_member@{host_and_path}{separator}options%5Bsearch_path%5D={schema}"
+    );
+    let member_pool = PgPool::connect(&member_url)
+        .await
+        .expect("connect non-CREATEROLE migration member");
+    let store = PostgresAuthorizationStore::new(member_pool.clone());
+    store
+        .migrate()
+        .await
+        .expect("preprovisioned member migrates without CREATEROLE");
+    let has_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', $1, 'CREATE')",
+    )
+    .bind(&schema)
+    .fetch_one(&member_pool)
+    .await
+    .expect("inspect post-migration owner privilege");
+    assert!(!has_create, "owner CREATE must be revoked after transfer");
+    let probe_url = format!(
+        "postgresql://{probe_role}:local_test_only_owner_probe@{host_and_path}{separator}options%5Bsearch_path%5D={schema}"
+    );
+    let probe_pool = PgPool::connect(&probe_url)
+        .await
+        .expect("connect unprivileged owner probe");
+    sqlx::query("SET ROLE cp_control_plane_owner")
+        .execute(&probe_pool)
+        .await
+        .expect("member can assume documented owner role");
+    let create_result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE \"{schema}\".owner_must_not_create (id INTEGER)"
+    )))
+    .execute(&probe_pool)
+    .await;
+    assert!(
+        create_result.is_err(),
+        "owner role must not retain application-schema CREATE"
+    );
+    sqlx::query("RESET ROLE")
+        .execute(&probe_pool)
+        .await
+        .expect("reset owner role after negative probe");
+    probe_pool.close().await;
+    member_pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .expect("remove member migration schema");
+    for role in [&role, &probe_role] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE \"{role}\"")))
+            .execute(&admin)
+            .await
+            .expect("remove migration probe role");
+    }
+}
+
 struct SnapshotRaceDatabase {
     first: PostgresAuthorizationStore,
     second: PostgresAuthorizationStore,
@@ -928,6 +1173,311 @@ async fn verified_enrollment_is_atomic_and_exactly_idempotent() {
 /// An existing runner is an immutable enrollment tuple, not a container that
 /// a second enrollment may extend with a different certificate, policy, or
 /// verified identity. Rotation has its own explicit administrative method.
+#[tokio::test]
+async fn verified_attestation_bind_claims_new_nonce_atomically_but_exact_retry_is_idempotent() {
+    let (store, pool) = migrated_store_and_pool().await;
+    let tenant = TenantId::new("tenant-bind-atomic").unwrap();
+    let runner = RunnerId::new("runner-bind-atomic").unwrap();
+    let fingerprint = CertificateFingerprint::new([0xa1; 32]);
+    let initial_policy = [0xa2; 32];
+    let initial_identity = verified_software_identity(0xa4, 0xa5);
+    let replacement_identity = verified_software_identity(0xa6, 0xa7);
+    let nonce = Nonce::new(vec![0xa8; 32]).unwrap();
+    store.create_tenant(&tenant, NOW).await.unwrap();
+    store.create_runner(&tenant, &runner, NOW).await.unwrap();
+    store
+        .add_certificate(&tenant, &runner, fingerprint, NOW)
+        .await
+        .unwrap();
+    store
+        .add_attestation_binding(&tenant, &runner, &initial_policy, &initial_identity, NOW)
+        .await
+        .unwrap();
+
+    store
+        .bind_verified_attestation(
+            &tenant,
+            &runner,
+            fingerprint,
+            &initial_policy,
+            &replacement_identity,
+            nonce.as_bytes(),
+            NOW + 300,
+            NOW,
+        )
+        .await
+        .unwrap();
+    // A newly verified exact tuple is an administrative retry, not a replay.
+    store
+        .bind_verified_attestation(
+            &tenant,
+            &runner,
+            fingerprint,
+            &initial_policy,
+            &replacement_identity,
+            nonce.as_bytes(),
+            NOW + 300,
+            NOW + 1,
+        )
+        .await
+        .unwrap();
+    let spent: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM spent_attestation_nonces")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(spent, 1);
+}
+
+#[tokio::test]
+async fn verified_software_signer_bindings_are_scoped_to_each_tenant_and_runner() {
+    let store = migrated_store().await;
+    let policy = [0xb1; 32];
+    let initial = verified_software_identity(0xb2, 0xb3);
+    let shared = verified_software_identity(0xb4, 0xb5);
+    for (tenant_name, runner_name, certificate, nonce) in [
+        ("tenant-shared-a", "runner-shared-a", 0xb6, 0xb7),
+        ("tenant-shared-b", "runner-shared-b", 0xb8, 0xb9),
+    ] {
+        let tenant = TenantId::new(tenant_name).unwrap();
+        let runner = RunnerId::new(runner_name).unwrap();
+        store.create_tenant(&tenant, NOW).await.unwrap();
+        store.create_runner(&tenant, &runner, NOW).await.unwrap();
+        let fingerprint = CertificateFingerprint::new([certificate; 32]);
+        let nonce_value = Nonce::new(vec![nonce; 32]).unwrap();
+        store
+            .add_certificate(&tenant, &runner, fingerprint, NOW)
+            .await
+            .unwrap();
+        store
+            .add_attestation_binding(&tenant, &runner, &policy, &initial, NOW)
+            .await
+            .unwrap();
+        store
+            .bind_verified_attestation(
+                &tenant,
+                &runner,
+                fingerprint,
+                &policy,
+                &shared,
+                nonce_value.as_bytes(),
+                NOW + 300,
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn verified_attestation_bind_replays_only_new_tuples_and_rolls_back_after_claim_failure() {
+    let (store, pool) = migrated_store_and_pool().await;
+    let tenant = TenantId::new("tenant-bind-negative").unwrap();
+    let runner = RunnerId::new("runner-bind-negative").unwrap();
+    let policy = [0xc1; 32];
+    let fingerprint = CertificateFingerprint::new([0xc2; 32]);
+    let initial = verified_software_identity(0xc3, 0xc4);
+    let first = verified_software_identity(0xc5, 0xc6);
+    let replayed = verified_software_identity(0xc7, 0xc8);
+    let failing = verified_software_identity(0xc9, 0xca);
+    let nonce = Nonce::new(vec![0xcb; 32]).unwrap();
+    let failing_nonce = Nonce::new(vec![0xcc; 32]).unwrap();
+    store.create_tenant(&tenant, NOW).await.unwrap();
+    store.create_runner(&tenant, &runner, NOW).await.unwrap();
+    store
+        .add_certificate(&tenant, &runner, fingerprint, NOW)
+        .await
+        .unwrap();
+    store
+        .add_attestation_binding(&tenant, &runner, &policy, &initial, NOW)
+        .await
+        .unwrap();
+    store
+        .bind_verified_attestation(
+            &tenant,
+            &runner,
+            fingerprint,
+            &policy,
+            &first,
+            nonce.as_bytes(),
+            NOW + 300,
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .bind_verified_attestation(
+                &tenant,
+                &runner,
+                fingerprint,
+                &policy,
+                &replayed,
+                nonce.as_bytes(),
+                NOW + 300,
+                NOW + 1
+            )
+            .await,
+        Err(cp_postgres::BindAttestationError::Replay)
+    ));
+    assert!(matches!(
+        store
+            .bind_verified_attestation(
+                &tenant,
+                &runner,
+                CertificateFingerprint::new([0xcd; 32]),
+                &policy,
+                &replayed,
+                Nonce::new(vec![0xce; 32]).unwrap().as_bytes(),
+                NOW + 300,
+                NOW + 1
+            )
+            .await,
+        Err(cp_postgres::BindAttestationError::Authorization(
+            AuthorizationError::RunnerNotAuthorized
+        ))
+    ));
+    sqlx::query("CREATE FUNCTION fail_bind_after_nonce() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test bind failure'; END $$")
+        .execute(&pool).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_bind_after_nonce BEFORE INSERT ON runner_attestation_bindings FOR EACH ROW EXECUTE FUNCTION fail_bind_after_nonce()")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        store
+            .bind_verified_attestation(
+                &tenant,
+                &runner,
+                fingerprint,
+                &policy,
+                &failing,
+                failing_nonce.as_bytes(),
+                NOW + 300,
+                NOW + 2
+            )
+            .await,
+        Err(cp_postgres::BindAttestationError::Authorization(
+            AuthorizationError::Unavailable
+        ))
+    ));
+    let nonce_rows: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM spent_attestation_nonces")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let binding_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM runner_attestation_bindings WHERE identity_sha256 = $1",
+    )
+    .bind(failing.sha256().to_vec())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((nonce_rows, binding_rows), (1, 0));
+}
+
+#[tokio::test]
+async fn verified_attestation_bind_rejects_inactive_lifecycle_state_without_claiming_nonce() {
+    enum InactiveState {
+        Tenant,
+        Runner,
+        Certificate,
+        Policy,
+    }
+
+    for (name, inactive, expected) in [
+        (
+            "tenant",
+            InactiveState::Tenant,
+            AuthorizationError::TenantNotAuthorized,
+        ),
+        (
+            "runner",
+            InactiveState::Runner,
+            AuthorizationError::RunnerNotAuthorized,
+        ),
+        (
+            "certificate",
+            InactiveState::Certificate,
+            AuthorizationError::RunnerNotAuthorized,
+        ),
+        (
+            "policy",
+            InactiveState::Policy,
+            AuthorizationError::PolicyNotAuthorized,
+        ),
+    ] {
+        let (store, pool) = migrated_store_and_pool().await;
+        let tenant = TenantId::new(format!("tenant-bind-inactive-{name}")).unwrap();
+        let runner = RunnerId::new(format!("runner-bind-inactive-{name}")).unwrap();
+        let fingerprint = CertificateFingerprint::new([0xd1; 32]);
+        let policy = [0xd2; 32];
+        let initial = verified_software_identity(0xd3, 0xd4);
+        let replacement = verified_software_identity(0xd5, 0xd6);
+        let nonce = Nonce::new(vec![0xd7; 32]).unwrap();
+        store.create_tenant(&tenant, NOW).await.unwrap();
+        store.create_runner(&tenant, &runner, NOW).await.unwrap();
+        store
+            .add_certificate(&tenant, &runner, fingerprint, NOW)
+            .await
+            .unwrap();
+        store
+            .add_attestation_binding(&tenant, &runner, &policy, &initial, NOW)
+            .await
+            .unwrap();
+        match inactive {
+            InactiveState::Tenant => store.disable_tenant(&tenant, NOW + 1).await.unwrap(),
+            InactiveState::Runner => store.suspend_runner(&runner, NOW + 1).await.unwrap(),
+            InactiveState::Certificate => store
+                .revoke_certificate(fingerprint, NOW + 1)
+                .await
+                .unwrap(),
+            InactiveState::Policy => store
+                .revoke_attestation_binding(
+                    &tenant,
+                    &runner,
+                    &policy,
+                    &AttestationBindingSelector::new(initial.provider_type(), *initial.sha256())
+                        .unwrap(),
+                    NOW + 1,
+                )
+                .await
+                .unwrap(),
+        }
+        assert!(
+            matches!(
+                store
+                    .bind_verified_attestation(
+                        &tenant,
+                        &runner,
+                        fingerprint,
+                        &policy,
+                        &replacement,
+                        nonce.as_bytes(),
+                        NOW + 300,
+                        NOW + 2,
+                    )
+                    .await,
+                Err(cp_postgres::BindAttestationError::Authorization(error)) if error == expected
+            ),
+            "{name} inactive state"
+        );
+        let nonce_rows: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM spent_attestation_nonces")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let binding_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM runner_attestation_bindings WHERE identity_sha256 = $1",
+        )
+        .bind(replacement.sha256().to_vec())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (nonce_rows, binding_rows),
+            (0, 0),
+            "{name} left no durable state"
+        );
+    }
+}
+
 #[tokio::test]
 async fn verified_enrollment_rejects_every_changed_immutable_tuple_value() {
     let (store, pool) = migrated_store_and_pool().await;
@@ -2068,7 +2618,7 @@ async fn sql_constraints_reject_invalid_ids_and_non_sha256_digests() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO runners (runner_id,tenant_id,state,created_at,revoked_at) VALUES ('runner-valid','tenant-valid','active',1,NULL)")
+    sqlx::query("INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) VALUES ('runner-valid','tenant-valid','active',1,1,NULL)")
         .execute(&pool)
         .await
         .unwrap();
@@ -2108,7 +2658,7 @@ async fn sql_constraints_enforce_provider_and_identity_kind_consistency() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO runners (runner_id,tenant_id,state,created_at,revoked_at) VALUES ('runner-provider','tenant-provider','active',1,NULL)")
+    sqlx::query("INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) VALUES ('runner-provider','tenant-provider','active',1,1,NULL)")
         .execute(&pool)
         .await
         .unwrap();
@@ -2731,7 +3281,7 @@ async fn sql_constraints_reject_all_cross_tenant_relationships() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO runners (runner_id,tenant_id,state,created_at,revoked_at) VALUES ('runner-a','tenant-a','active',1,NULL),('runner-b','tenant-b','active',1,NULL)")
+    sqlx::query("INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) VALUES ('runner-a','tenant-a','active',1,1,NULL),('runner-b','tenant-b','active',1,1,NULL)")
         .execute(&pool)
         .await
         .unwrap();

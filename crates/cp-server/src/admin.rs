@@ -12,13 +12,13 @@ use cp_api::{
         AttestationBindingSelector, CertificateFingerprint, GrantId, RunnerId, SnapshotId,
         TenantId, WorkspaceId,
     },
-    seal::policy_sha256,
+    seal::{policy_sha256, replay_expires_at},
 };
 use cp_attestation::{
     Evidence, Measurement, Nonce, ProviderType, SealingPolicy, verify_runner_evidence,
 };
 use cp_kms::BindingContext;
-use cp_postgres::PostgresAuthorizationStore;
+use cp_postgres::{BindAttestationError, PostgresAuthorizationStore};
 use serde::Deserialize;
 
 use crate::{
@@ -66,6 +66,11 @@ pub async fn run(config: AdminConfig) -> Result<()> {
         },
         Command::Runner(arguments) => match arguments.action {
             RunnerAction::Enroll(arguments) => enroll(&store, arguments, now).await,
+            RunnerAction::Attestation(arguments) => match arguments.action {
+                crate::config::RunnerAttestationAction::Bind(arguments) => {
+                    bind_attestation(&store, arguments, now).await
+                }
+            },
             RunnerAction::Suspend { runner_id } => reported(
                 store
                     .suspend_runner(&runner(&runner_id)?, now)
@@ -187,6 +192,50 @@ pub async fn run(config: AdminConfig) -> Result<()> {
             ),
         },
         Command::Migrate(_) | Command::Serve(_) => bail!("administrative command was invalid"),
+    }
+}
+
+async fn bind_attestation(
+    store: &PostgresAuthorizationStore,
+    arguments: crate::config::BindAttestationArgs,
+    now: i64,
+) -> Result<()> {
+    let policy = read_policy(&arguments.policy_file)?;
+    let nonce = Nonce::new(read_input(&arguments.nonce_file)?)
+        .ok_or_else(|| anyhow!("attestation bind nonce was invalid"))?;
+    let evidence = strict_evidence(&read_input(&arguments.evidence_file)?)?;
+    let identity = verify_runner_evidence(&policy, &evidence, &nonce, now)
+        .map_err(|_| anyhow!("attestation bind evidence was denied"))?;
+    let digest = policy_digest(&policy)?;
+    let fingerprint = validated_runner_certificate_fingerprint(
+        &arguments.certificate_file,
+        &arguments.runner_ca_file,
+    )?;
+    let expires_at = replay_expires_at(evidence.issued_at, policy.freshness_seconds);
+    let runner_id = arguments.runner_id.clone();
+    reported(
+        store
+            .bind_verified_attestation(
+                &tenant(&arguments.tenant_id)?,
+                &runner(&arguments.runner_id)?,
+                fingerprint,
+                &digest,
+                &identity,
+                nonce.as_bytes(),
+                expires_at,
+                now,
+            )
+            .await
+            .map_err(bind_error),
+        &runner_id,
+        "attestation_bound",
+    )
+}
+
+fn bind_error(error: BindAttestationError) -> anyhow::Error {
+    match error {
+        BindAttestationError::Replay => anyhow!("attestation bind evidence was replayed"),
+        BindAttestationError::Authorization(error) => store_error(error),
     }
 }
 

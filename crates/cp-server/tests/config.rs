@@ -106,6 +106,29 @@ fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
         [
             "cp-server",
             "runner",
+            "attestation",
+            "bind",
+            "--admin-database-url-file",
+            "/admin-db",
+            "--tenant-id",
+            "tenant-1",
+            "--runner-id",
+            "runner-1",
+            "--certificate-file",
+            "/certificate.pem",
+            "--runner-ca-file",
+            "/runner-ca.pem",
+            "--policy-file",
+            "/policy.json",
+            "--evidence-file",
+            "/evidence.json",
+            "--nonce-file",
+            "/nonce",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "runner",
             "enroll",
             "--database-url-file",
             "/db",
@@ -224,6 +247,55 @@ fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
     ] {
         assert!(Cli::try_parse_from(arguments).is_ok(), "{arguments:?}");
     }
+}
+
+#[test]
+fn migrate_and_lifecycle_use_only_the_administrative_database_url_file() {
+    assert!(
+        Cli::try_parse_from(["cp-server", "migrate", "--database-url-file", "/serve-db",])
+            .unwrap()
+            .into_migrate_config()
+            .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cp-server",
+            "migrate",
+            "--admin-database-url-file",
+            "/admin-db",
+        ])
+        .unwrap()
+        .into_migrate_config()
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cp-server",
+            "tenant",
+            "create",
+            "--database-url-file",
+            "/serve-db",
+            "--tenant-id",
+            "tenant-1",
+        ])
+        .unwrap()
+        .into_admin_config()
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "cp-server",
+            "tenant",
+            "create",
+            "--admin-database-url-file",
+            "/admin-db",
+            "--tenant-id",
+            "tenant-1",
+        ])
+        .unwrap()
+        .into_admin_config()
+        .is_ok()
+    );
 }
 
 /// The breaking v1 migration must be acknowledged explicitly before a

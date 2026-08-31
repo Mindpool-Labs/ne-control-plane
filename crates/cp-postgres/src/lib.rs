@@ -3,5 +3,5 @@
 mod authorization;
 mod nonce;
 
-pub use authorization::PostgresAuthorizationStore;
+pub use authorization::{BindAttestationError, PostgresAuthorizationStore};
 pub use nonce::PostgresNonceStore;

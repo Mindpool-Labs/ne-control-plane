@@ -65,17 +65,63 @@ these paths:
 
 | Purpose | Example path |
 | --- | --- |
-| PostgreSQL URL | `/run/secrets/database-url` |
+| Serving PostgreSQL URL | `/run/secrets/database-url` |
+| Migration and lifecycle PostgreSQL URL | `/run/secrets/admin-database-url` |
 | Transit token | `/run/secrets/transit-token` |
 | Transit CA bundle | `/run/secrets/transit-ca.pem` |
 | API server certificate | `/run/secrets/server-cert.pem` |
 | API server private key | `/run/secrets/server-key.pem` |
 | Runner CA bundle | `/run/secrets/runner-ca.pem` |
 
-Run migrations with the database URL file:
+Bootstrap two capability roles once: `cp_server_runtime` is a NOLOGIN,
+non-superuser capability role; `cp_control_plane_owner` is a separate NOLOGIN
+function owner. The migrator is a member of the owner role. Create a separate
+LOGIN role that is a member of `cp_server_runtime` for `serve`. Do not use the
+serving login for migrations or lifecycle administration. Mount URL and token
+files read-only, with mode `0400` or stricter, and rotate each login/token by
+atomically replacing its mounted file.
+The migration login must control the application schema and be a member of
+`cp_control_plane_owner`; it does not need `CREATEROLE` after the two
+capability roles are pre-provisioned.
+
+Use these exact capability-role attributes. The migration rejects a
+pre-existing capability role with a privileged parent, target-database direct
+privilege, or target-schema object ownership instead of changing it.
+
+```sql
+CREATE ROLE cp_server_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE cp_control_plane_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT cp_control_plane_owner TO migration_login;
+GRANT cp_server_runtime TO serving_login;
+REVOKE CREATE ON SCHEMA app_schema FROM PUBLIC;
+```
+
+Before migration, verify that `PUBLIC` has no `CREATE` privilege on the
+application schema. The migration rejects that state rather than changing it:
+
+```sql
+SELECT NOT EXISTS (
+  SELECT 1
+  FROM pg_namespace AS n
+  CROSS JOIN LATERAL aclexplode(n.nspacl) AS acl
+  WHERE n.nspname = 'app_schema'
+    AND acl.grantee = 0
+    AND acl.privilege_type = 'CREATE'
+);
+```
+
+Capability-role grants are cluster-global and accumulate for each application
+schema that uses these fixed role names. Deploy one production application
+schema per database/role pair until deployment-specific capability-role names
+are available. Each constrained snapshot-recording function remains static and
+schema-qualified to its own creation schema.
+
+Run migrations with the administrative URL file:
 
 ```sh
-cp-server migrate --database-url-file /run/secrets/database-url
+cp-server migrate --admin-database-url-file /run/secrets/admin-database-url
 ```
 
 Start the mTLS API and the separate probe listener with the same mounted files:
@@ -126,6 +172,7 @@ authorization records:
 
 - `tenant create` and `tenant disable`
 - `runner enroll`, `runner suspend`, `runner activate`, and `runner revoke`
+- `runner attestation bind` for a freshly verified replacement identity
 - `certificate rotate` and `certificate revoke`
 - `binding revoke`
 - `grant create` and `grant revoke`
@@ -136,6 +183,8 @@ exact nonce, and verifies the runner identity before one atomic database write.
 It does not persist the PEM input, evidence, nonce, bearer token, or a private
 key. Lifecycle commands report a stable affected identifier and final state;
 they do not print secret material or a complete certificate fingerprint.
+Use `--admin-database-url-file /run/secrets/admin-database-url` for every
+lifecycle command. The serving command accepts only `--database-url-file`.
 
 Release verifies the mTLS principal, evidence, durable authorization, immutable
 snapshot binding, and restore grant before it claims the nonce or calls the

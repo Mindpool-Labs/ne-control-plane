@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use ed25519_dalek::SigningKey;
 use ne_attestation::{
     AttestationProvider, Evidence, EvidenceRequest, Measurement, Nonce, ProviderType,
@@ -42,6 +43,10 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const MANIFEST_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MANIFEST_HASH_BYTES: [u8; 32] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+];
 const SNAPSHOT_ID: &str = "01J0SNAPSHOTKEYRELEASE";
 const DEK: [u8; 32] = [0x5a; 32];
 
@@ -54,8 +59,11 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
     let environment = IntegrationEnvironment::from_env()?;
     let certificates = Certificates::new()?;
     let signing_key = SigningKey::from_bytes(&[0x42; 32]);
+    let race_signing_key = SigningKey::from_bytes(&[0x43; 32]);
+    let race_policy = policy(&race_signing_key);
     let policy = policy(&signing_key);
     let enrollment_evidence = evidence(&signing_key, &policy, 0)?;
+    let race_enrollment_evidence = evidence(&race_signing_key, &race_policy, 15)?;
 
     migrate(&environment).await?;
     environment
@@ -65,12 +73,38 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
         )
         .await?;
     enroll_runner(&environment, &certificates, &policy, &enrollment_evidence).await?;
+    environment
+        .admin(
+            &["tenant", "create", "--tenant-id", "race-tenant"],
+            "race-tenant active",
+        )
+        .await?;
+    enroll_runner_as(
+        &environment,
+        &certificates,
+        &race_policy,
+        &race_enrollment_evidence,
+        "race-tenant",
+        "race-runner",
+        "race-client.pem",
+    )
+    .await?;
+    environment
+        .assert_runtime_least_privilege_and_record_capability()
+        .await?;
     let mut server = RunningServer::start(&environment, &certificates)
         .await
         .context("start initial cp-server")?;
     let runtime = runtime_client(&server, &certificates)?;
 
-    let seal = wrap_seal(&runtime, &policy).await?;
+    let encrypts_before_wrap = environment.encrypt_count()?;
+    let seal = match wrap_seal(&runtime, &policy).await {
+        Ok(seal) => seal,
+        Err(_) if environment.encrypt_count()? == encrypts_before_wrap => {
+            bail!("initial wrap failed before Transit encryption")
+        }
+        Err(_) => bail!("initial wrap failed after Transit encryption"),
+    };
     issue_grant(&environment).await?;
     let first_evidence = evidence(&signing_key, &policy, 1)?;
     let decrypts_before_first_release = environment.decrypt_count()?;
@@ -83,7 +117,14 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
         bail!("the successful release did not make exactly one Transit decrypt request")
     }
 
-    assert_conflicting_binding_single_winner(&server, &certificates, &policy, &environment).await?;
+    assert_conflicting_binding_single_winner(
+        &server,
+        &certificates,
+        &policy,
+        &race_policy,
+        &environment,
+    )
+    .await?;
 
     assert_single_winner(
         &server,
@@ -271,6 +312,7 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
 
 struct IntegrationEnvironment {
     database_url_file: PathBuf,
+    admin_database_url_file: PathBuf,
     image_database_url_file: PathBuf,
     transit_token_file: PathBuf,
     next_transit_token_file: PathBuf,
@@ -288,6 +330,7 @@ impl IntegrationEnvironment {
     fn from_env() -> Result<Self> {
         Ok(Self {
             database_url_file: required_path("CP_TEST_DATABASE_URL_FILE")?,
+            admin_database_url_file: required_path("CP_TEST_ADMIN_DATABASE_URL_FILE")?,
             image_database_url_file: required_path("CP_TEST_IMAGE_DATABASE_URL_FILE")?,
             transit_token_file: required_path("CP_TEST_TRANSIT_TOKEN_FILE")?,
             next_transit_token_file: required_path("CP_TEST_NEXT_TRANSIT_TOKEN_FILE")?,
@@ -449,7 +492,13 @@ impl IntegrationEnvironment {
     fn decrypt_count(&self) -> Result<usize> {
         let audit = std::fs::read(&self.transit_audit_log_file)
             .map_err(|_| anyhow!("read integration Transit audit log failed"))?;
-        count_transit_decrypt_requests(&audit)
+        count_transit_requests(&audit, "transit/decrypt/ne-snapshot-kek")
+    }
+
+    fn encrypt_count(&self) -> Result<usize> {
+        let audit = std::fs::read(&self.transit_audit_log_file)
+            .map_err(|_| anyhow!("read integration Transit audit log failed"))?;
+        count_transit_requests(&audit, "transit/encrypt/ne-snapshot-kek")
     }
 
     async fn wait_for_healthy(&self, container_id: &str) -> Result<()> {
@@ -478,28 +527,29 @@ impl IntegrationEnvironment {
     }
 
     fn replace_database_address(&self, address: &str) -> Result<()> {
-        let current = Zeroizing::new(
-            std::fs::read(&self.database_url_file)
-                .map_err(|_| anyhow!("read database URL failed"))?,
-        );
-        let at = current
-            .iter()
-            .position(|byte| *byte == b'@')
-            .ok_or_else(|| anyhow!("database URL was invalid"))?;
-        let path = current[at + 1..]
-            .iter()
-            .position(|byte| *byte == b'/')
-            .map(|offset| at + 1 + offset)
-            .ok_or_else(|| anyhow!("database URL was invalid"))?;
-        let mut replacement = Zeroizing::new(Vec::with_capacity(current.len() + address.len()));
-        replacement.extend_from_slice(&current[..=at]);
-        replacement.extend_from_slice(address.as_bytes());
-        replacement.extend_from_slice(&current[path..]);
-        let temporary = self.database_url_file.with_extension("replacement");
-        std::fs::write(&temporary, &*replacement)
-            .map_err(|_| anyhow!("write replacement database URL failed"))?;
-        std::fs::rename(temporary, &self.database_url_file)
-            .map_err(|_| anyhow!("replace database URL failed"))?;
+        for url_file in [&self.database_url_file, &self.admin_database_url_file] {
+            let current = Zeroizing::new(
+                std::fs::read(url_file).map_err(|_| anyhow!("read database URL failed"))?,
+            );
+            let at = current
+                .iter()
+                .position(|byte| *byte == b'@')
+                .ok_or_else(|| anyhow!("database URL was invalid"))?;
+            let path = current[at + 1..]
+                .iter()
+                .position(|byte| *byte == b'/')
+                .map(|offset| at + 1 + offset)
+                .ok_or_else(|| anyhow!("database URL was invalid"))?;
+            let mut replacement = Zeroizing::new(Vec::with_capacity(current.len() + address.len()));
+            replacement.extend_from_slice(&current[..=at]);
+            replacement.extend_from_slice(address.as_bytes());
+            replacement.extend_from_slice(&current[path..]);
+            let temporary = url_file.with_extension("replacement");
+            std::fs::write(&temporary, &*replacement)
+                .map_err(|_| anyhow!("write replacement database URL failed"))?;
+            std::fs::rename(temporary, url_file)
+                .map_err(|_| anyhow!("replace database URL failed"))?;
+        }
         Ok(())
     }
 
@@ -516,11 +566,173 @@ impl IntegrationEnvironment {
         }
     }
 
+    fn admin_database_url(&self) -> Result<String> {
+        let value = Zeroizing::new(
+            std::fs::read_to_string(&self.admin_database_url_file)
+                .map_err(|_| anyhow!("read integration admin database URL failed"))?,
+        );
+        let trimmed = value.trim();
+        if trimmed.starts_with("postgresql://") {
+            Ok(trimmed.to_owned())
+        } else {
+            bail!("integration admin database URL was invalid")
+        }
+    }
+
+    async fn configure_runtime_login(&self) -> Result<()> {
+        let runtime_url = self.database_url()?;
+        let password = runtime_url
+            .strip_prefix("postgresql://cp_server_runtime_login:")
+            .and_then(|value| value.split_once('@').map(|(password, _)| password))
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| anyhow!("integration runtime database URL was invalid"))?;
+        let admin_url = self.admin_database_url()?;
+        let admin = sqlx::PgPool::connect(&admin_url)
+            .await
+            .map_err(|_| anyhow!("connect integration admin database failed"))?;
+        sqlx::query("DROP ROLE IF EXISTS cp_server_runtime_login")
+            .execute(&admin)
+            .await
+            .map_err(|_| anyhow!("reset integration runtime login failed"))?;
+        let statement = format!(
+            "CREATE ROLE cp_server_runtime_login LOGIN IN ROLE cp_server_runtime PASSWORD '{password}'"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&admin)
+            .await
+            .map_err(|_| anyhow!("create integration runtime login failed"))?;
+        Ok(())
+    }
+
+    /// The serving role must not lock or mutate lifecycle rows directly. Its
+    /// one privileged write path is the constrained record function, which
+    /// validates and locks every authorization predicate itself.
+    async fn assert_runtime_least_privilege_and_record_capability(&self) -> Result<()> {
+        let pool = sqlx::PgPool::connect(&self.database_url()?)
+            .await
+            .map_err(|_| anyhow!("connect runtime PostgreSQL role failed"))?;
+        let fingerprint: Vec<u8> = sqlx::query_scalar(
+            "SELECT certificate_sha256 FROM runner_certificates WHERE tenant_id = 'integration-tenant' \
+             AND runner_id = 'integration-runner' AND state = 'active'",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| anyhow!("read runtime certificate selector failed"))?;
+        let policy: Vec<u8> = sqlx::query_scalar(
+            "SELECT policy_sha256 FROM runner_attestation_bindings WHERE tenant_id = 'integration-tenant' \
+             AND runner_id = 'integration-runner' AND state = 'active'",
+        )
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| anyhow!("read runtime policy selector failed"))?;
+        for statement in [
+            "SELECT state FROM tenants WHERE tenant_id = 'integration-tenant' FOR SHARE",
+            "UPDATE runners SET state = 'revoked' WHERE runner_id = 'integration-runner'",
+            "INSERT INTO snapshot_bindings (snapshot_id, tenant_id, runner_id, source_workspace_id, manifest_sha256, policy_sha256, created_at) VALUES ('runtime-direct-write', 'integration-tenant', 'integration-runner', 'integration-workspace', decode('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'hex'), decode('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'hex'), 1)",
+            "SELECT pg_catalog.pg_read_file('postgresql.conf')",
+        ] {
+            if sqlx::query(statement).execute(&pool).await.is_ok() {
+                bail!("runtime PostgreSQL role unexpectedly received a privileged capability")
+            }
+        }
+        let mut transaction = pool
+            .begin()
+            .await
+            .map_err(|_| anyhow!("begin runtime PostgreSQL transaction failed"))?;
+        sqlx::query(
+            "INSERT INTO spent_attestation_nonces (nonce_sha256, expires_at, claimed_at) \
+             VALUES (decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'hex'), 2, 1) \
+             ON CONFLICT (nonce_sha256) DO UPDATE SET expires_at = EXCLUDED.expires_at, \
+             claimed_at = EXCLUDED.claimed_at WHERE spent_attestation_nonces.expires_at < EXCLUDED.claimed_at",
+        )
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| anyhow!("claim runtime nonce failed"))?;
+        let call =
+            |snapshot: &str, tenant: &str, runner: &str, certificate: &[u8], policy: &[u8]| {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT public.cp_record_snapshot_binding($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(snapshot.to_owned())
+                .bind(tenant.to_owned())
+                .bind(runner.to_owned())
+                .bind(certificate.to_vec())
+                .bind("integration-workspace".to_owned())
+                .bind(MANIFEST_HASH_BYTES.to_vec())
+                .bind(policy.to_vec())
+                .bind(1_i64)
+            };
+        if call(
+            "runtime-privilege-probe",
+            "integration-tenant",
+            "integration-runner",
+            &fingerprint,
+            &policy,
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| anyhow!("call constrained runtime record function failed"))?
+            != "ok"
+        {
+            bail!("constrained runtime record function rejected exact authorization")
+        }
+        for (tenant, runner, certificate, candidate_policy, expected) in [
+            (
+                "race-tenant",
+                "integration-runner",
+                fingerprint.as_slice(),
+                policy.as_slice(),
+                "runner_not_authorized",
+            ),
+            (
+                "integration-tenant",
+                "race-runner",
+                fingerprint.as_slice(),
+                policy.as_slice(),
+                "runner_not_authorized",
+            ),
+            (
+                "integration-tenant",
+                "integration-runner",
+                &[0_u8; 32][..],
+                policy.as_slice(),
+                "runner_not_authorized",
+            ),
+            (
+                "integration-tenant",
+                "integration-runner",
+                fingerprint.as_slice(),
+                &[0_u8; 32][..],
+                "policy_not_authorized",
+            ),
+        ] {
+            let outcome = call(
+                "runtime-privilege-reject",
+                tenant,
+                runner,
+                certificate,
+                candidate_policy,
+            )
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| {
+                anyhow!("call constrained runtime record function rejection case failed")
+            })?;
+            if outcome != expected {
+                bail!("constrained runtime record function crossed an authorization predicate")
+            }
+        }
+        transaction
+            .rollback()
+            .await
+            .map_err(|_| anyhow!("roll back runtime PostgreSQL permission probe failed"))
+    }
+
     async fn admin(&self, arguments: &[&str], expected: &str) -> Result<()> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cp-server"));
         command
-            .arg("--database-url-file")
-            .arg(&self.database_url_file)
+            .arg("--admin-database-url-file")
+            .arg(&self.admin_database_url_file)
             .args(arguments)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -530,7 +742,7 @@ impl IntegrationEnvironment {
             .await
             .context("run cp-server administration")?;
         if !output.status.success() || output.stdout.trim_ascii() != expected.as_bytes() {
-            bail!("cp-server administration failed")
+            bail!("cp-server administration action failed for expected stable state: {expected}")
         }
         Ok(())
     }
@@ -554,6 +766,12 @@ impl Certificates {
             false,
         )?;
         let valid_client = signed_certificate(
+            &server_ca,
+            &server_ca_key,
+            vec![ExtendedKeyUsagePurpose::ClientAuth],
+            false,
+        )?;
+        let race_client = signed_certificate(
             &server_ca,
             &server_ca_key,
             vec![ExtendedKeyUsagePurpose::ClientAuth],
@@ -583,12 +801,22 @@ impl Certificates {
             directory.path().join("client-key.pem"),
             valid_client.1.serialize_pem(),
         )?;
+        write_pem(
+            directory.path().join("race-client.pem"),
+            race_client.0.pem(),
+        )?;
+        write_pem(
+            directory.path().join("race-client-key.pem"),
+            race_client.1.serialize_pem(),
+        )?;
         for file in [
             "server.pem",
             "server-key.pem",
             "runner-ca.pem",
             "client.pem",
             "client-key.pem",
+            "race-client.pem",
+            "race-client-key.pem",
         ] {
             make_image_readable(&directory.path().join(file))?;
         }
@@ -882,14 +1110,14 @@ async fn migrate(environment: &IntegrationEnvironment) -> Result<()> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cp-server"));
     command
         .arg("migrate")
-        .arg("--database-url-file")
-        .arg(&environment.database_url_file)
+        .arg("--admin-database-url-file")
+        .arg(&environment.admin_database_url_file)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     remove_integration_environment(&mut command);
     let status = command.status().await.context("run cp-server migrations")?;
     if status.success() {
-        Ok(())
+        environment.configure_runtime_login().await
     } else {
         bail!("cp-server migration failed")
     }
@@ -898,6 +1126,8 @@ async fn migrate(environment: &IntegrationEnvironment) -> Result<()> {
 fn remove_integration_environment(command: &mut Command) {
     for name in [
         "CP_TEST_DATABASE_URL_FILE",
+        "CP_TEST_ADMIN_DATABASE_URL_FILE",
+        "CP_TEST_IMAGE_DATABASE_URL_FILE",
         "CP_TEST_TRANSIT_TOKEN_FILE",
         "CP_TEST_NEXT_TRANSIT_TOKEN_FILE",
         "CP_TEST_INVALID_TRANSIT_TOKEN_FILE",
@@ -920,17 +1150,86 @@ fn runtime_client_for_endpoint(
     endpoint: &str,
     certificates: &Certificates,
 ) -> Result<ControlPlaneKeyReleaseClient> {
+    runtime_client_for_files(endpoint, certificates, "client.pem", "client-key.pem")
+}
+
+fn runtime_client_for_files(
+    endpoint: &str,
+    certificates: &Certificates,
+    client_certificate: &str,
+    client_key: &str,
+) -> Result<ControlPlaneKeyReleaseClient> {
     ControlPlaneKeyReleaseClient::new_mtls(
         endpoint.to_owned(),
         None,
         ControlPlaneTlsFiles {
             ca_cert: certificates.path("runner-ca.pem"),
-            client_cert: certificates.path("client.pem"),
-            client_key: certificates.path("client-key.pem"),
+            client_cert: certificates.path(client_certificate),
+            client_key: certificates.path(client_key),
         },
         Arc::new(now),
     )
     .map_err(|_| anyhow!("construct runtime mTLS client failed"))
+}
+
+async fn raw_wrap_denial(
+    server: &RunningServer,
+    certificates: &Certificates,
+    client_certificate: &str,
+    client_key: &str,
+    policy: &SealingPolicy,
+    snapshot_id: &str,
+    manifest_hash: &str,
+) -> Result<(reqwest::StatusCode, String)> {
+    let ca_pem = std::fs::read(certificates.path("runner-ca.pem"))
+        .map_err(|_| anyhow!("read integration runner CA failed"))?;
+    let mut identity_pem = Zeroizing::new(
+        std::fs::read(certificates.path(client_certificate))
+            .map_err(|_| anyhow!("read integration raw client certificate failed"))?,
+    );
+    let client_key = Zeroizing::new(
+        std::fs::read(certificates.path(client_key))
+            .map_err(|_| anyhow!("read integration raw client key failed"))?,
+    );
+    identity_pem.extend_from_slice(&client_key);
+    let client = reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&ca_pem)
+                .map_err(|_| anyhow!("parse integration runner CA failed"))?,
+        )
+        .identity(
+            reqwest::Identity::from_pem(&identity_pem)
+                .map_err(|_| anyhow!("parse integration raw client identity failed"))?,
+        )
+        .build()
+        .map_err(|_| anyhow!("construct integration raw mTLS client failed"))?;
+    let response = client
+        .post(format!(
+            "https://localhost:{}/v2/seal/wrap-dek",
+            server.api_port
+        ))
+        .json(&serde_json::json!({
+            "dek_b64": B64.encode(DEK),
+            "snapshot_id": snapshot_id,
+            "workspace_id": "integration-workspace",
+            "manifest_canonical_sha256": manifest_hash,
+            "policy": policy,
+        }))
+        .send()
+        .await
+        .map_err(|_| anyhow!("send integration raw mTLS wrap failed"))?;
+    let status = response.status();
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|_| anyhow!("parse integration raw mTLS denial failed"))?;
+    let reason = body
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("integration raw mTLS denial omitted reason"))?;
+    Ok((status, reason.to_owned()))
 }
 
 struct OneConnectionTunnel {
@@ -1066,10 +1365,31 @@ async fn enroll_runner(
     policy: &SealingPolicy,
     evidence: &Evidence,
 ) -> Result<()> {
+    enroll_runner_as(
+        environment,
+        certificates,
+        policy,
+        evidence,
+        "integration-tenant",
+        "integration-runner",
+        "client.pem",
+    )
+    .await
+}
+
+async fn enroll_runner_as(
+    environment: &IntegrationEnvironment,
+    certificates: &Certificates,
+    policy: &SealingPolicy,
+    evidence: &Evidence,
+    tenant_id: &str,
+    runner_id: &str,
+    certificate_name: &str,
+) -> Result<()> {
     let policy_file = certificates.path("policy.json");
     let evidence_file = certificates.path("enrollment-evidence.json");
     let nonce_file = certificates.path("enrollment-nonce");
-    let certificate_file = certificates.path("client.pem");
+    let certificate_file = certificates.path(certificate_name);
     let runner_ca_file = certificates.path("runner-ca.pem");
     std::fs::write(&policy_file, serde_json::to_vec(policy)?)?;
     std::fs::write(&evidence_file, serde_json::to_vec(evidence)?)?;
@@ -1080,9 +1400,9 @@ async fn enroll_runner(
                 "runner",
                 "enroll",
                 "--tenant-id",
-                "integration-tenant",
+                tenant_id,
                 "--runner-id",
-                "integration-runner",
+                runner_id,
                 "--certificate-file",
                 certificate_file
                     .to_str()
@@ -1104,7 +1424,7 @@ async fn enroll_runner(
                     .to_str()
                     .ok_or_else(|| anyhow!("integration nonce path was invalid"))?,
             ],
-            "integration-runner active",
+            &format!("{runner_id} active"),
         )
         .await
 }
@@ -1146,16 +1466,21 @@ async fn issue_grant_for(
         .await
 }
 
+/// Same-tenant recorders serialize at the canonical authorization locks before
+/// either can reach the insert trigger. This uses two separately authorized
+/// tenants to prove the global snapshot-binding boundary; Task 5 handler and
+/// store tests cover the same-tenant HTTP 409 conflict separately.
 async fn assert_conflicting_binding_single_winner(
     server: &RunningServer,
     certificates: &Certificates,
     policy: &SealingPolicy,
+    race_policy: &SealingPolicy,
     environment: &IntegrationEnvironment,
 ) -> Result<()> {
     const CONFLICTING_SNAPSHOT: &str = "01J0CONFLICTINGBINDING";
     const FIRST_GATE: i32 = 1_313_165_901;
     const SECOND_GATE: i32 = 1_313_165_902;
-    let database_url = environment.database_url()?;
+    let database_url = environment.admin_database_url()?;
     let gate_pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect(&database_url)
@@ -1217,9 +1542,28 @@ async fn assert_conflicting_binding_single_winner(
             )
             .await
     });
-    let first_waiter = wait_for_exact_advisory_wait(&admin_pool, gate_pid, first_lock).await?;
-    let second_runtime = runtime_client(server, certificates)?;
-    let second_policy = policy.clone();
+    let first_waiter = match wait_for_exact_advisory_wait(&admin_pool, gate_pid, first_lock).await {
+        Ok(waiter) => waiter,
+        Err(error) => {
+            let first_finished = first.is_finished();
+            let inserted_bindings: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM snapshot_bindings WHERE snapshot_id = $1")
+                    .bind(CONFLICTING_SNAPSHOT)
+                    .fetch_one(&admin_pool)
+                    .await
+                    .map_err(|_| anyhow!("inspect blocked conflicting wrap failed"))?;
+            return Err(error.context(format!(
+                "first conflicting wrap finished={first_finished}, persisted_bindings={inserted_bindings}, gate_pid={gate_pid}, gate_identity={first_lock:?}"
+            )));
+        }
+    };
+    let second_runtime = runtime_client_for_files(
+        &server.endpoint(),
+        certificates,
+        "race-client.pem",
+        "race-client-key.pem",
+    )?;
+    let second_policy = race_policy.clone();
     let second = tokio::spawn(async move {
         second_runtime
             .wrap_dek(
@@ -1231,22 +1575,38 @@ async fn assert_conflicting_binding_single_winner(
             )
             .await
     });
-    let second_waiter = wait_for_exact_advisory_wait(&admin_pool, gate_pid, second_lock).await?;
+    let second_waiter = match wait_for_exact_advisory_wait(&admin_pool, gate_pid, second_lock).await
+    {
+        Ok(waiter) => waiter,
+        Err(error) => {
+            let first_finished = first.is_finished();
+            let second_finished = second.is_finished();
+            let inserted_bindings: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM snapshot_bindings WHERE snapshot_id = $1")
+                    .bind(CONFLICTING_SNAPSHOT)
+                    .fetch_one(&admin_pool)
+                    .await
+                    .map_err(|_| anyhow!("inspect blocked conflicting wrap failed"))?;
+            return Err(error.context(format!(
+                "first_waiter={first_waiter}, first_finished={first_finished}, second_finished={second_finished}, persisted_bindings={inserted_bindings}, gate_pid={gate_pid}, gate_identity={second_lock:?}"
+            )));
+        }
+    };
     if first_waiter == second_waiter {
         bail!("named conflicting requests did not use distinct PostgreSQL backends")
     }
-    sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(SECOND_GATE)
-        .execute(&mut *gate)
-        .await
-        .map_err(|_| anyhow!("release second integration snapshot gate failed"))?;
-    let second_result = second.await.context("join second conflicting wrap")?;
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(FIRST_GATE)
         .execute(&mut *gate)
         .await
         .map_err(|_| anyhow!("release first integration snapshot gate failed"))?;
     let first_result = first.await.context("join first conflicting wrap")?;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(SECOND_GATE)
+        .execute(&mut *gate)
+        .await
+        .map_err(|_| anyhow!("release second integration snapshot gate failed"))?;
+    let second_result = second.await.context("join second conflicting wrap")?;
     sqlx::query("DROP TRIGGER integration_snapshot_gate ON snapshot_bindings")
         .execute(&admin_pool)
         .await
@@ -1255,12 +1615,21 @@ async fn assert_conflicting_binding_single_winner(
         .execute(&admin_pool)
         .await
         .map_err(|_| anyhow!("drop integration snapshot race function failed"))?;
-    if second_result.is_err() || !is_conflict(&first_result) {
+    if first_result.is_err() {
         bail!("controlled conflicting binding race did not select the released winner")
     }
-    let persisted: (String, String, String, Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT tenant_id, runner_id, source_workspace_id, manifest_sha256, policy_sha256 \
-         FROM snapshot_bindings WHERE snapshot_id = $1",
+    if let Err(error) = second_result {
+        assert_denial_error(error)?;
+    } else {
+        bail!("controlled conflicting binding race did not deny the losing tenant")
+    }
+    let persisted: (String, String, String, Vec<u8>, Vec<u8>, String, String) = sqlx::query_as(
+        "SELECT s.tenant_id, s.runner_id, s.source_workspace_id, s.manifest_sha256, s.policy_sha256, \
+                t.state, r.state \
+         FROM snapshot_bindings s \
+         JOIN tenants t ON t.tenant_id = s.tenant_id \
+         JOIN runners r ON r.tenant_id = s.tenant_id AND r.runner_id = s.runner_id \
+         WHERE s.snapshot_id = $1",
     )
     .bind(CONFLICTING_SNAPSHOT)
     .fetch_one(&admin_pool)
@@ -1275,10 +1644,32 @@ async fn assert_conflicting_binding_single_winner(
     if persisted.0 != "integration-tenant"
         || persisted.1 != "integration-runner"
         || persisted.2 != "integration-workspace"
-        || persisted.3 != vec![0xff; 32]
+        || persisted.3 != MANIFEST_HASH_BYTES.to_vec()
         || persisted.4 != expected_policy
+        || persisted.5 != "active"
+        || persisted.6 != "active"
     {
         bail!("controlled immutable snapshot winner did not persist the successful request tuple")
+    }
+    let (status, reason) = raw_wrap_denial(
+        server,
+        certificates,
+        "race-client.pem",
+        "race-client-key.pem",
+        race_policy,
+        CONFLICTING_SNAPSHOT,
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    )
+    .await?;
+    if status != reqwest::StatusCode::FORBIDDEN || reason != "snapshot_not_authorized" {
+        bail!("cross-tenant snapshot conflict did not return its exact public denial")
+    }
+    if environment
+        .snapshot_binding_count(CONFLICTING_SNAPSHOT)
+        .await?
+        != 1
+    {
+        bail!("cross-tenant snapshot denial created a local binding")
     }
     Ok(())
 }
@@ -1332,15 +1723,6 @@ async fn wait_for_exact_advisory_wait(
         }
         sleep(Duration::from_millis(10)).await;
     }
-}
-
-fn is_conflict<T>(result: &Result<T, ne_seal::SealError>) -> bool {
-    matches!(
-        result,
-        Err(ne_seal::SealError::ControlPlaneRelease(
-            ne_seal::key_release_cp::ControlPlaneError::Conflict
-        ))
-    )
 }
 
 async fn assert_single_winner(
@@ -1618,7 +2000,7 @@ fn now() -> i64 {
         })
 }
 
-fn count_transit_decrypt_requests(audit: &[u8]) -> Result<usize> {
+fn count_transit_requests(audit: &[u8], expected_path: &str) -> Result<usize> {
     let text =
         std::str::from_utf8(audit).map_err(|_| anyhow!("Transit audit log was not UTF-8"))?;
     let mut count = 0;
@@ -1628,19 +2010,19 @@ fn count_transit_decrypt_requests(audit: &[u8]) -> Result<usize> {
         }
         let record: serde_json::Value = serde_json::from_str(line)
             .map_err(|_| anyhow!("Transit audit log contained a malformed record"))?;
-        let is_decrypt_request = record.get("type").and_then(serde_json::Value::as_str)
+        let is_expected_request = record.get("type").and_then(serde_json::Value::as_str)
             == Some("request")
             && record
                 .get("request")
                 .and_then(|request| request.get("path"))
                 .and_then(serde_json::Value::as_str)
-                == Some("transit/decrypt/ne-snapshot-kek")
+                == Some(expected_path)
             && record
                 .get("request")
                 .and_then(|request| request.get("operation"))
                 .and_then(serde_json::Value::as_str)
                 == Some("update");
-        if is_decrypt_request {
+        if is_expected_request {
             count += 1;
         }
     }
@@ -1654,10 +2036,13 @@ fn transit_audit_counter_counts_only_exact_decrypt_requests() {
 {"type":"request","request":{"path":"transit/encrypt/ne-snapshot-kek","operation":"update"}}
 {"type":"request","request":{"path":"transit/decrypt/ne-snapshot-kek","operation":"read"}}
 "#;
-    assert_eq!(count_transit_decrypt_requests(records).unwrap(), 1);
+    assert_eq!(
+        count_transit_requests(records, "transit/decrypt/ne-snapshot-kek").unwrap(),
+        1
+    );
 }
 
 #[test]
 fn transit_audit_counter_rejects_malformed_records() {
-    assert!(count_transit_decrypt_requests(b"{not-json}\n").is_err());
+    assert!(count_transit_requests(b"{not-json}\n", "transit/decrypt/ne-snapshot-kek").is_err());
 }

@@ -26,6 +26,9 @@ pub struct Cli {
     /// File containing the PostgreSQL connection URL for the selected action.
     #[arg(long, global = true)]
     database_url_file: Option<PathBuf>,
+    /// File containing the PostgreSQL administrative connection URL.
+    #[arg(long, global = true)]
+    admin_database_url_file: Option<PathBuf>,
     /// Process action to run.
     #[command(subcommand)]
     command: Command,
@@ -58,11 +61,15 @@ impl Cli {
         let Self {
             development,
             database_url_file,
+            admin_database_url_file,
             command,
         } = self;
         let Command::Serve(arguments) = command else {
             bail!("serve configuration requires the serve command");
         };
+        if admin_database_url_file.is_some() {
+            bail!("serve does not accept an admin database URL");
+        }
         (*arguments).into_config(development, database_url_file)
     }
 
@@ -76,7 +83,7 @@ impl Cli {
             bail!("migration configuration requires the migrate command");
         };
         Ok(MigrateConfig {
-            database_url_file: required_file(self.database_url_file, "database URL")?,
+            database_url_file: required_file(self.admin_database_url_file, "admin database URL")?,
         })
     }
 
@@ -89,7 +96,8 @@ impl Cli {
     /// URL file was omitted.
     pub fn into_admin_config(self) -> Result<AdminConfig> {
         let Self {
-            database_url_file,
+            database_url_file: _,
+            admin_database_url_file,
             command,
             ..
         } = self;
@@ -99,7 +107,7 @@ impl Cli {
             | Command::Certificate(_)
             | Command::Binding(_)
             | Command::Grant(_) => Ok(AdminConfig {
-                database_url_file: required_file(database_url_file, "database URL")?,
+                database_url_file: required_file(admin_database_url_file, "admin database URL")?,
                 command,
             }),
             _ => bail!("administrative configuration requires an administrative command"),
@@ -178,6 +186,8 @@ pub struct RunnerArgs {
 pub enum RunnerAction {
     /// Enroll one runner, certificate, and verified policy identity.
     Enroll(EnrollArgs),
+    /// Add a verified replacement attestation identity for an enrolled runner.
+    Attestation(RunnerAttestationArgs),
     /// Suspend an active runner.
     Suspend {
         /// Runner identifier.
@@ -196,6 +206,47 @@ pub enum RunnerAction {
         #[arg(long)]
         runner_id: String,
     },
+}
+
+/// Verified runner-attestation lifecycle commands.
+#[derive(Args)]
+pub struct RunnerAttestationArgs {
+    /// Attestation lifecycle action.
+    #[command(subcommand)]
+    pub action: RunnerAttestationAction,
+}
+
+/// Verified runner-attestation lifecycle action.
+#[derive(Subcommand)]
+pub enum RunnerAttestationAction {
+    /// Verify evidence and bind its identity to an existing active runner.
+    Bind(BindAttestationArgs),
+}
+
+/// Inputs required to bind a verified replacement identity.
+#[derive(Args)]
+pub struct BindAttestationArgs {
+    /// Tenant that owns the existing runner.
+    #[arg(long)]
+    pub tenant_id: String,
+    /// Existing runner identifier.
+    #[arg(long)]
+    pub runner_id: String,
+    /// Existing leaf-first PEM certificate bundle.
+    #[arg(long)]
+    pub certificate_file: PathBuf,
+    /// Runner CA PEM bundle that must validate the leaf certificate.
+    #[arg(long)]
+    pub runner_ca_file: PathBuf,
+    /// Strict sealing-policy JSON file.
+    #[arg(long)]
+    pub policy_file: PathBuf,
+    /// Strict attestation evidence JSON file.
+    #[arg(long)]
+    pub evidence_file: PathBuf,
+    /// Raw evidence nonce file.
+    #[arg(long)]
+    pub nonce_file: PathBuf,
 }
 
 /// Verified enrollment inputs.

@@ -41,7 +41,7 @@ pub const MIN_FRESHNESS_SECONDS: u64 = 30;
 ///
 /// Policies outside the bounded range are rejected so evidence cannot remain
 /// valid indefinitely.
-pub const MAX_FRESHNESS_SECONDS: u64 = 24 * 60 * 60;
+pub const MAX_FRESHNESS_SECONDS: u64 = 60 * 60;
 
 /// The instant a spent nonce's record may be dropped.
 ///
