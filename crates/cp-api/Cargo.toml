@@ -34,6 +34,12 @@ subtle = "2.6"
 # cp-attestation and cp-kms.
 ne-attestation = { workspace = true }
 ed25519-dalek = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+p384 = "0.13"
+rsa = "0.9"
+sha2 = { workspace = true }
 tower = { workspace = true }
 http-body-util = "0.1"
 

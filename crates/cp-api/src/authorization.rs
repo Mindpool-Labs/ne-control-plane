@@ -154,9 +154,21 @@ impl std::fmt::Debug for AttestationBindingSelector {
 /// A stable, non-sensitive authorization outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AuthorizationError {
-    /// The caller or requested durable state is not authorized.
-    #[error("authorization denied")]
-    Denied,
+    /// The principal cannot resolve to an active enrolled runner.
+    #[error("runner not authorized")]
+    RunnerNotAuthorized,
+    /// The runner tenant is disabled or otherwise unavailable for authorization.
+    #[error("tenant not authorized")]
+    TenantNotAuthorized,
+    /// The policy has no active binding for this runner.
+    #[error("policy not authorized")]
+    PolicyNotAuthorized,
+    /// The snapshot is absent or belongs to another tenant.
+    #[error("snapshot not authorized")]
+    SnapshotNotAuthorized,
+    /// The requested restore is outside an active same-runner grant.
+    #[error("restore not authorized")]
+    RestoreNotAuthorized,
     /// A snapshot identifier already has different immutable authorization data.
     #[error("snapshot binding conflict")]
     SnapshotBindingConflict,
@@ -335,6 +347,16 @@ pub trait RunnerAuthorizer: Send + Sync + std::fmt::Debug {
         policy_sha256: &[u8; 32],
         now: i64,
     ) -> Result<(), AuthorizationError>;
+    /// Check immutable snapshot compatibility before expensive KMS work.
+    ///
+    /// An absent snapshot or an exact binding is compatible. A different
+    /// same-tenant binding conflicts; a cross-tenant snapshot is denied.
+    async fn check_snapshot_binding(
+        &self,
+        runner: &AuthorizedRunner,
+        binding: &NewSnapshotBinding,
+        now: i64,
+    ) -> Result<(), AuthorizationError>;
     /// Persist or exactly match immutable snapshot binding data after KMS wrap.
     async fn record_snapshot_binding(
         &self,
@@ -396,7 +418,7 @@ impl RunnerAuthorizer for InMemoryDevelopmentAuthorizer {
         if principal.is_development() {
             Self::development_runner()
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
 
@@ -407,7 +429,7 @@ impl RunnerAuthorizer for InMemoryDevelopmentAuthorizer {
         _now: i64,
     ) -> Result<(), AuthorizationError> {
         if !Self::same_runner(runner) {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         let mut state = self
             .state
@@ -417,6 +439,26 @@ impl RunnerAuthorizer for InMemoryDevelopmentAuthorizer {
         Ok(())
     }
 
+    async fn check_snapshot_binding(
+        &self,
+        runner: &AuthorizedRunner,
+        binding: &NewSnapshotBinding,
+        _now: i64,
+    ) -> Result<(), AuthorizationError> {
+        if !Self::same_runner(runner) {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        match state.snapshots.get(binding.snapshot_id()) {
+            Some(existing) if existing == binding => Ok(()),
+            Some(_) => Err(AuthorizationError::SnapshotBindingConflict),
+            None => Ok(()),
+        }
+    }
+
     async fn record_snapshot_binding(
         &self,
         runner: &AuthorizedRunner,
@@ -424,14 +466,14 @@ impl RunnerAuthorizer for InMemoryDevelopmentAuthorizer {
         _now: i64,
     ) -> Result<(), AuthorizationError> {
         if !Self::same_runner(runner) {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         let mut state = self
             .state
             .lock()
             .map_err(|_| AuthorizationError::Unavailable)?;
         if !state.policies.contains(binding.policy_sha256()) {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         match state.snapshots.get(binding.snapshot_id()) {
             Some(existing) if existing == binding => Ok(()),
@@ -452,20 +494,22 @@ impl RunnerAuthorizer for InMemoryDevelopmentAuthorizer {
         _now: i64,
     ) -> Result<(), AuthorizationError> {
         if !Self::same_runner(runner) {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         let mut state = self
             .state
             .lock()
             .map_err(|_| AuthorizationError::Unavailable)?;
         let Some(binding) = state.snapshots.get(request.snapshot_id()) else {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::SnapshotNotAuthorized);
         };
         if binding.manifest_sha256() != request.manifest_sha256()
             || binding.policy_sha256() != request.policy_sha256()
-            || !state.policies.contains(request.policy_sha256())
         {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::SnapshotNotAuthorized);
+        }
+        if !state.policies.contains(request.policy_sha256()) {
+            return Err(AuthorizationError::PolicyNotAuthorized);
         }
         state.grants.insert((
             request.snapshot_id().clone(),
@@ -600,7 +644,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             restarted.authorize_release(&runner, &old_release, 10).await,
-            Err(AuthorizationError::Denied),
+            Err(AuthorizationError::SnapshotNotAuthorized),
         );
         let fresh_conflicting_binding = NewSnapshotBinding::new(
             binding.snapshot_id().clone(),
@@ -666,7 +710,7 @@ mod tests {
             store
                 .authorize_release(&runner, &wrong_snapshot_request, 10)
                 .await,
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::SnapshotNotAuthorized)
         );
         let wrong_policy = [8u8; 32];
         let wrong_policy_request = ReleaseAuthorization::new(
@@ -680,7 +724,7 @@ mod tests {
             store
                 .authorize_release(&runner, &wrong_policy_request, 10)
                 .await,
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::SnapshotNotAuthorized)
         );
         let wrong_manifest = [9u8; 32];
         let wrong_manifest_request = ReleaseAuthorization::new(
@@ -694,7 +738,7 @@ mod tests {
             store
                 .authorize_release(&runner, &wrong_manifest_request, 10)
                 .await,
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::SnapshotNotAuthorized)
         );
     }
 
@@ -705,7 +749,7 @@ mod tests {
             store
                 .resolve_active_runner(&ClientPrincipal::from_fingerprint([9u8; 32]), 10)
                 .await,
-            Err(AuthorizationError::Denied),
+            Err(AuthorizationError::RunnerNotAuthorized),
         );
     }
 }

@@ -7,7 +7,7 @@ use cp_api::authorization::{
     RunnerId, TenantId, WorkspaceId,
 };
 use cp_attestation::{IdentityKind, ProviderType, VerifiedAttestationIdentity};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -57,7 +57,7 @@ impl PostgresAuthorizationStore {
         if matches == Some(true) {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
     /// Disable an active tenant. Repeating a disable is idempotent.
@@ -92,7 +92,7 @@ impl PostgresAuthorizationStore {
         if exact == Some(true) {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
     /// Transition an active runner to suspended.
@@ -131,7 +131,44 @@ impl PostgresAuthorizationStore {
         runner: &RunnerId,
         now: i64,
     ) -> Result<(), AuthorizationError> {
-        transition(&self.pool, "UPDATE runners SET state = 'revoked', revoked_at = $2 WHERE runner_id = $1 AND state IN ('active', 'suspended')", runner.as_str(), now, "SELECT state = 'revoked' FROM runners WHERE runner_id = $1").await
+        let tenant: Option<String> =
+            sqlx::query_scalar("SELECT tenant_id FROM runners WHERE runner_id = $1")
+                .bind(runner.as_str())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+        let Some(tenant) = tenant else {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        lock_lifecycle_tenant_and_runner(&mut tx, &tenant, runner.as_str()).await?;
+        let changed = sqlx::query(
+            "UPDATE runners SET state = 'revoked', revoked_at = $2 WHERE runner_id = $1 \
+             AND state IN ('active', 'suspended')",
+        )
+        .bind(runner.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if changed.rows_affected() == 0 {
+            let revoked: Option<bool> =
+                sqlx::query_scalar("SELECT state = 'revoked' FROM runners WHERE runner_id = $1")
+                    .bind(runner.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| AuthorizationError::Unavailable)?;
+            if revoked != Some(true) {
+                return Err(AuthorizationError::RunnerNotAuthorized);
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)
     }
     /// Attach an active certificate fingerprint to its exact enrolled runner.
     pub async fn add_certificate(
@@ -149,7 +186,7 @@ impl PostgresAuthorizationStore {
         if exact == Some(true) {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
     /// Revoke an enrolled certificate terminally.
@@ -158,11 +195,34 @@ impl PostgresAuthorizationStore {
         fingerprint: CertificateFingerprint,
         now: i64,
     ) -> Result<(), AuthorizationError> {
+        let owner: Option<(String, String)> = sqlx::query_as(
+            "SELECT tenant_id, runner_id FROM runner_certificates WHERE certificate_sha256 = $1",
+        )
+        .bind(fingerprint.as_bytes().to_vec())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|_| AuthorizationError::Unavailable)?;
+        if let Some((tenant, runner)) = owner {
+            lock_lifecycle_tenant_and_runner(&mut tx, &tenant, &runner).await?;
+            // The final row in the common order is this certificate. The
+            // separate statements make the order independent of planner join
+            // choices and hold it through the state transition.
+            let _: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM runner_certificates WHERE certificate_sha256 = $1 \
+                 AND tenant_id = $2 AND runner_id = $3 FOR UPDATE",
+            )
+            .bind(fingerprint.as_bytes().to_vec())
+            .bind(&tenant)
+            .bind(&runner)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)?;
+        }
         let changed = sqlx::query(
             "UPDATE runner_certificates SET state = 'revoked', revoked_at = $2 \
              WHERE certificate_sha256 = $1 AND state = 'active'",
@@ -190,7 +250,7 @@ impl PostgresAuthorizationStore {
                 .await
                 .map_err(|_| AuthorizationError::Unavailable)
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
     /// Create an active verified identity binding.
@@ -246,7 +306,7 @@ impl PostgresAuthorizationStore {
         if exact == Some(true) {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
     /// Revoke a verified identity binding terminally.
@@ -263,6 +323,10 @@ impl PostgresAuthorizationStore {
             .begin()
             .await
             .map_err(|_| AuthorizationError::Unavailable)?;
+        // Policy bindings are the last authorization rows in the common
+        // order. This writer has no certificate selector, so it takes the
+        // tenant -> runner prefix before locking its exact binding.
+        lock_lifecycle_tenant_and_runner(&mut tx, tenant.as_str(), runner.as_str()).await?;
         let states: Vec<String> = sqlx::query_scalar(
             "SELECT state FROM runner_attestation_bindings \
              WHERE runner_id = $1 AND tenant_id = $2 AND provider_type = $3 \
@@ -277,10 +341,10 @@ impl PostgresAuthorizationStore {
         .await
         .map_err(|_| AuthorizationError::Unavailable)?;
         let Some(state) = states.first() else {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         };
         if states.len() != 1 {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         if state == "revoked" {
             return tx
@@ -289,7 +353,7 @@ impl PostgresAuthorizationStore {
                 .map_err(|_| AuthorizationError::Unavailable);
         }
         if state != "active" {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         let changed = sqlx::query(
             "UPDATE runner_attestation_bindings SET state = 'revoked', revoked_at = $6 \
@@ -306,7 +370,7 @@ impl PostgresAuthorizationStore {
         .await
         .map_err(|_| AuthorizationError::Unavailable)?;
         if changed.rows_affected() != 1 {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         }
         tx.commit()
             .await
@@ -388,12 +452,150 @@ impl PostgresAuthorizationStore {
                 .await
                 .map_err(|_| AuthorizationError::Unavailable)
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RunnerNotAuthorized)
         }
     }
     /// Revoke a restore grant terminally.
     pub async fn revoke_grant(&self, grant: &GrantId, now: i64) -> Result<(), AuthorizationError> {
         transition(&self.pool, "UPDATE restore_grants SET state='revoked', revoked_at=$2 WHERE grant_id=$1 AND state='active'", grant.as_str(), now, "SELECT state='revoked' FROM restore_grants WHERE grant_id=$1").await
+    }
+
+    /// Revalidate the certificate, runner, and tenant carried by a previously
+    /// resolved capability. This is deliberately repeated after KMS work.
+    async fn require_active_runner(
+        &self,
+        runner: &AuthorizedRunner,
+    ) -> Result<(), AuthorizationError> {
+        let certificate = certificate_bytes(runner)?;
+        // This is a read precheck. It deliberately takes no row locks: an
+        // autocommit `FOR UPDATE` would be released before the KMS operation
+        // and cannot protect the later record. `record_snapshot_binding`
+        // rechecks under its explicit ordered transaction locks.
+        let state: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT t.state, r.state, c.state FROM tenants t \
+             JOIN runners r ON r.tenant_id = t.tenant_id \
+             JOIN runner_certificates c ON c.runner_id = r.runner_id AND c.tenant_id = r.tenant_id \
+             WHERE r.runner_id = $1 AND r.tenant_id = $2 AND c.certificate_sha256 = $3",
+        )
+        .bind(runner.runner_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .bind(certificate)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        classify_runner_state(state)
+    }
+
+    /// Transactional form of [`Self::require_active_runner`].
+    async fn require_active_runner_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        runner: &AuthorizedRunner,
+    ) -> Result<(), AuthorizationError> {
+        let certificate = certificate_bytes(runner)?;
+        // PostgreSQL does not promise the physical lock-acquisition order of
+        // a multi-table `FOR UPDATE` join. Lock each exact lifecycle row in
+        // this documented order instead: tenant -> runner -> certificate.
+        // `require_active_policy_in_transaction` then locks active policy
+        // bindings last. Lifecycle writers use the same prefix order.
+        let tenant_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM tenants WHERE tenant_id = $1 FOR UPDATE")
+                .bind(runner.tenant_id().as_str())
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| AuthorizationError::Unavailable)?;
+        match tenant_state.as_deref() {
+            Some("active") => {}
+            Some(_) => return Err(AuthorizationError::TenantNotAuthorized),
+            None => return Err(AuthorizationError::RunnerNotAuthorized),
+        }
+
+        let runner_state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM runners WHERE runner_id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(runner.runner_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if runner_state.as_deref() != Some("active") {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
+
+        let certificate_state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM runner_certificates WHERE certificate_sha256 = $1 \
+             AND runner_id = $2 AND tenant_id = $3 FOR UPDATE",
+        )
+        .bind(certificate)
+        .bind(runner.runner_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if certificate_state.as_deref() == Some("active") {
+            Ok(())
+        } else {
+            Err(AuthorizationError::RunnerNotAuthorized)
+        }
+    }
+
+    /// Require a live binding for the requested policy. Identity matching is
+    /// intentionally later in release authorization so an enrolled policy
+    /// with the wrong verified identity stays a runner denial.
+    async fn require_active_policy(
+        &self,
+        runner: &AuthorizedRunner,
+        policy: &[u8; 32],
+    ) -> Result<(), AuthorizationError> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runner_attestation_bindings WHERE runner_id = $1 \
+             AND tenant_id = $2 AND policy_sha256 = $3 AND state = 'active')",
+        )
+        .bind(runner.runner_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .bind(policy.to_vec())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if active {
+            Ok(())
+        } else {
+            Err(AuthorizationError::PolicyNotAuthorized)
+        }
+    }
+
+    /// Transactional form of [`Self::require_active_policy`].
+    async fn require_active_policy_in_transaction(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        runner: &AuthorizedRunner,
+        policy: &[u8; 32],
+    ) -> Result<(), AuthorizationError> {
+        let active_rows: Vec<String> = sqlx::query_scalar(
+            "SELECT state FROM runner_attestation_bindings WHERE runner_id = $1 \
+             AND tenant_id = $2 AND policy_sha256 = $3 AND state = 'active' FOR UPDATE",
+        )
+        .bind(runner.runner_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .bind(policy.to_vec())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if active_rows.is_empty() {
+            Err(AuthorizationError::PolicyNotAuthorized)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn classify_runner_state(
+    state: Option<(String, String, String)>,
+) -> Result<(), AuthorizationError> {
+    match state {
+        Some((tenant, _, _)) if tenant != "active" => Err(AuthorizationError::TenantNotAuthorized),
+        Some((_, runner, certificate)) if runner == "active" && certificate == "active" => Ok(()),
+        _ => Err(AuthorizationError::RunnerNotAuthorized),
     }
 }
 
@@ -405,12 +607,31 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
         _now: i64,
     ) -> Result<AuthorizedRunner, AuthorizationError> {
         let Some(fingerprint) = principal.certificate_sha256() else {
-            return Err(AuthorizationError::Denied);
+            return Err(AuthorizationError::RunnerNotAuthorized);
         };
-        let row: Option<(String, String)> = sqlx::query_as("SELECT r.tenant_id, r.runner_id FROM runner_certificates c JOIN runners r ON r.runner_id=c.runner_id AND r.tenant_id=c.tenant_id JOIN tenants t ON t.tenant_id=r.tenant_id WHERE c.certificate_sha256=$1 AND c.state='active' AND r.state='active' AND t.state='active'").bind(fingerprint.to_vec()).fetch_optional(&self.pool).await.map_err(|_| AuthorizationError::Unavailable)?;
-        let Some((tenant, runner)) = row else {
-            return Err(AuthorizationError::Denied);
+        // The authenticated certificate selects this row. It is therefore
+        // safe to distinguish its disabled tenant without exposing another
+        // principal or tenant through an existence oracle.
+        let row: Option<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT r.tenant_id, r.runner_id, t.state, r.state, c.state \
+             FROM runner_certificates c \
+             JOIN runners r ON r.runner_id = c.runner_id AND r.tenant_id = c.tenant_id \
+             JOIN tenants t ON t.tenant_id = r.tenant_id \
+             WHERE c.certificate_sha256 = $1",
+        )
+        .bind(fingerprint.to_vec())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        let Some((tenant, runner, tenant_state, runner_state, certificate_state)) = row else {
+            return Err(AuthorizationError::RunnerNotAuthorized);
         };
+        if tenant_state != "active" {
+            return Err(AuthorizationError::TenantNotAuthorized);
+        }
+        if runner_state != "active" || certificate_state != "active" {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
         Ok(AuthorizedRunner::new(
             TenantId::new(tenant)?,
             RunnerId::new(runner)?,
@@ -423,29 +644,38 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
         policy: &[u8; 32],
         _now: i64,
     ) -> Result<(), AuthorizationError> {
-        let certificate = certificate_bytes(runner)?;
-        let valid: Option<bool> = sqlx::query_scalar(
-            "SELECT EXISTS ( \
-             SELECT 1 FROM runner_attestation_bindings b \
-             JOIN runners r ON r.runner_id = b.runner_id AND r.tenant_id = b.tenant_id \
-             JOIN tenants t ON t.tenant_id = r.tenant_id \
-             JOIN runner_certificates c ON c.runner_id = r.runner_id AND c.tenant_id = r.tenant_id \
-             WHERE b.runner_id = $1 AND b.tenant_id = $2 AND b.policy_sha256 = $3 \
-             AND b.state = 'active' AND r.state = 'active' AND t.state = 'active' \
-             AND c.certificate_sha256 = $4 AND c.state = 'active' \
-             )",
+        self.require_active_runner(runner).await?;
+        self.require_active_policy(runner, policy).await
+    }
+    async fn check_snapshot_binding(
+        &self,
+        runner: &AuthorizedRunner,
+        binding: &NewSnapshotBinding,
+        _now: i64,
+    ) -> Result<(), AuthorizationError> {
+        self.require_active_runner(runner).await?;
+        self.require_active_policy(runner, binding.policy_sha256())
+            .await?;
+        let existing: Option<(String, bool)> = sqlx::query_as(
+            "SELECT tenant_id, tenant_id=$2 AND runner_id=$3 AND source_workspace_id=$4 \
+             AND manifest_sha256=$5 AND policy_sha256=$6 \
+             FROM snapshot_bindings WHERE snapshot_id=$1",
         )
-        .bind(runner.runner_id().as_str())
+        .bind(binding.snapshot_id().as_str())
         .bind(runner.tenant_id().as_str())
-        .bind(policy.to_vec())
-        .bind(certificate)
+        .bind(runner.runner_id().as_str())
+        .bind(binding.source_workspace_id().as_str())
+        .bind(binding.manifest_sha256().to_vec())
+        .bind(binding.policy_sha256().to_vec())
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| AuthorizationError::Unavailable)?;
-        if valid == Some(true) {
-            Ok(())
-        } else {
-            Err(AuthorizationError::Denied)
+        match existing {
+            None | Some((_, true)) => Ok(()),
+            Some((tenant, _)) if tenant != runner.tenant_id().as_str() => {
+                Err(AuthorizationError::SnapshotNotAuthorized)
+            }
+            Some(_) => Err(AuthorizationError::SnapshotBindingConflict),
         }
     }
     async fn record_snapshot_binding(
@@ -459,6 +689,10 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
             .begin()
             .await
             .map_err(|_| AuthorizationError::Unavailable)?;
+        self.require_active_runner_in_transaction(&mut tx, runner)
+            .await?;
+        self.require_active_policy_in_transaction(&mut tx, runner, binding.policy_sha256())
+            .await?;
         let existing: Option<(String, bool)> = sqlx::query_as("SELECT tenant_id, tenant_id=$2 AND runner_id=$3 AND source_workspace_id=$4 AND manifest_sha256=$5 AND policy_sha256=$6 FROM snapshot_bindings WHERE snapshot_id=$1 FOR KEY SHARE")
             .bind(binding.snapshot_id().as_str())
             .bind(runner.tenant_id().as_str())
@@ -471,15 +705,11 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
             .map_err(|_| AuthorizationError::Unavailable)?;
         if let Some((tenant_id, exact)) = existing {
             if tenant_id != runner.tenant_id().as_str() {
-                return Err(AuthorizationError::Denied);
+                return Err(AuthorizationError::SnapshotNotAuthorized);
             }
             if !exact {
                 return Err(AuthorizationError::SnapshotBindingConflict);
             }
-        }
-        let authorized: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM runner_certificates c JOIN runners r ON r.runner_id=c.runner_id AND r.tenant_id=c.tenant_id JOIN tenants t ON t.tenant_id=r.tenant_id JOIN runner_attestation_bindings b ON b.runner_id=r.runner_id AND b.tenant_id=r.tenant_id WHERE r.runner_id=$1 AND r.tenant_id=$2 AND c.certificate_sha256=$3 AND c.state='active' AND r.state='active' AND t.state='active' AND b.policy_sha256=$4 AND b.state='active')").bind(runner.runner_id().as_str()).bind(runner.tenant_id().as_str()).bind(certificate_bytes(runner)?).bind(binding.policy_sha256().to_vec()).fetch_one(&mut *tx).await.map_err(|_| AuthorizationError::Unavailable)?;
-        if !authorized {
-            return Err(AuthorizationError::Denied);
         }
         let insert = sqlx::query("INSERT INTO snapshot_bindings (snapshot_id, tenant_id, runner_id, source_workspace_id, manifest_sha256, policy_sha256, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING").bind(binding.snapshot_id().as_str()).bind(runner.tenant_id().as_str()).bind(runner.runner_id().as_str()).bind(binding.source_workspace_id().as_str()).bind(binding.manifest_sha256().to_vec()).bind(binding.policy_sha256().to_vec()).bind(now).execute(&mut *tx).await.map_err(|_| AuthorizationError::Unavailable)?;
         if insert.rows_affected() == 0 {
@@ -487,7 +717,7 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
             match persisted {
                 Some((tenant_id, true)) if tenant_id == runner.tenant_id().as_str() => {}
                 Some((tenant_id, _)) if tenant_id != runner.tenant_id().as_str() => {
-                    return Err(AuthorizationError::Denied);
+                    return Err(AuthorizationError::SnapshotNotAuthorized);
                 }
                 _ => return Err(AuthorizationError::SnapshotBindingConflict),
             }
@@ -502,11 +732,67 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
         request: &ReleaseAuthorization<'_>,
         now: i64,
     ) -> Result<(), AuthorizationError> {
-        let allowed: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM snapshot_bindings s JOIN runners r ON r.runner_id=s.runner_id AND r.tenant_id=s.tenant_id JOIN tenants t ON t.tenant_id=s.tenant_id JOIN runner_certificates c ON c.runner_id=r.runner_id AND c.tenant_id=r.tenant_id JOIN runner_attestation_bindings b ON b.runner_id=r.runner_id AND b.tenant_id=r.tenant_id JOIN restore_grants g ON g.snapshot_id=s.snapshot_id AND g.tenant_id=s.tenant_id WHERE s.snapshot_id=$1 AND s.tenant_id=$2 AND s.runner_id=$3 AND s.manifest_sha256=$4 AND s.policy_sha256=$5 AND r.state='active' AND t.state='active' AND c.certificate_sha256=$6 AND c.state='active' AND b.policy_sha256=$5 AND b.provider_type=$7 AND b.identity_kind=$8 AND b.identity_sha256=$9 AND b.state='active' AND g.runner_id=$3 AND g.destination_workspace_id=$10 AND g.state='active' AND g.not_before <= $11 AND $11 < g.expires_at)").bind(request.snapshot_id().as_str()).bind(runner.tenant_id().as_str()).bind(runner.runner_id().as_str()).bind(request.manifest_sha256().to_vec()).bind(request.policy_sha256().to_vec()).bind(certificate_bytes(runner)?).bind(provider_type(request.identity().provider_type())?).bind(identity_kind(request.identity().kind())).bind(request.identity().sha256().to_vec()).bind(request.destination_workspace_id().as_str()).bind(now).fetch_one(&self.pool).await.map_err(|_| AuthorizationError::Unavailable)?;
-        if allowed {
+        self.require_active_runner(runner).await?;
+        let snapshot: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT tenant_id, runner_id, manifest_sha256 = $3 AND policy_sha256 = $4 \
+             FROM snapshot_bindings WHERE snapshot_id = $1 AND tenant_id = $2",
+        )
+        .bind(request.snapshot_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .bind(request.manifest_sha256().to_vec())
+        .bind(request.policy_sha256().to_vec())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        let Some((tenant_id, source_runner, immutable_match)) = snapshot else {
+            return Err(AuthorizationError::SnapshotNotAuthorized);
+        };
+        if tenant_id != runner.tenant_id().as_str() {
+            return Err(AuthorizationError::SnapshotNotAuthorized);
+        }
+        if !immutable_match {
+            return Err(AuthorizationError::SnapshotNotAuthorized);
+        }
+        if source_runner != runner.runner_id().as_str() {
+            return Err(AuthorizationError::RestoreNotAuthorized);
+        }
+        self.require_active_policy(runner, request.policy_sha256())
+            .await?;
+        let identity_matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM runner_attestation_bindings \
+             WHERE runner_id = $1 AND tenant_id = $2 AND policy_sha256 = $3 \
+             AND provider_type = $4 AND identity_kind = $5 AND identity_sha256 = $6 \
+             AND state = 'active')",
+        )
+        .bind(runner.runner_id().as_str())
+        .bind(runner.tenant_id().as_str())
+        .bind(request.policy_sha256().to_vec())
+        .bind(provider_type(request.identity().provider_type())?)
+        .bind(identity_kind(request.identity().kind()))
+        .bind(request.identity().sha256().to_vec())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if !identity_matches {
+            return Err(AuthorizationError::RunnerNotAuthorized);
+        }
+        let grant_matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM restore_grants WHERE tenant_id = $1 \
+             AND runner_id = $2 AND snapshot_id = $3 AND destination_workspace_id = $4 \
+             AND state = 'active' AND not_before <= $5 AND $5 < expires_at)",
+        )
+        .bind(runner.tenant_id().as_str())
+        .bind(runner.runner_id().as_str())
+        .bind(request.snapshot_id().as_str())
+        .bind(request.destination_workspace_id().as_str())
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| AuthorizationError::Unavailable)?;
+        if grant_matches {
             Ok(())
         } else {
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RestoreNotAuthorized)
         }
     }
 }
@@ -514,9 +800,44 @@ impl RunnerAuthorizer for PostgresAuthorizationStore {
 fn certificate_bytes(runner: &AuthorizedRunner) -> Result<Vec<u8>, AuthorizationError> {
     match runner.certificate_identity() {
         RunnerCertificateIdentity::MutualTls(value) => Ok(value.as_bytes().to_vec()),
-        RunnerCertificateIdentity::Development => Err(AuthorizationError::Denied),
+        RunnerCertificateIdentity::Development => Err(AuthorizationError::RunnerNotAuthorized),
     }
 }
+
+/// Lock the lifecycle prefix shared by record-time authorization and the
+/// revocation writers. Callers then lock either the certificate or the policy
+/// binding as their final exact row. Keeping these as separate statements
+/// makes the lock order explicit to PostgreSQL and avoids planner-dependent
+/// join ordering.
+async fn lock_lifecycle_tenant_and_runner(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    runner: &str,
+) -> Result<(), AuthorizationError> {
+    let tenant_exists: Option<bool> =
+        sqlx::query_scalar("SELECT TRUE FROM tenants WHERE tenant_id = $1 FOR UPDATE")
+            .bind(tenant)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| AuthorizationError::Unavailable)?;
+    if tenant_exists.is_none() {
+        return Err(AuthorizationError::RunnerNotAuthorized);
+    }
+    let runner_exists: Option<bool> = sqlx::query_scalar(
+        "SELECT TRUE FROM runners WHERE runner_id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(runner)
+    .bind(tenant)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| AuthorizationError::Unavailable)?;
+    if runner_exists.is_some() {
+        Ok(())
+    } else {
+        Err(AuthorizationError::RunnerNotAuthorized)
+    }
+}
+
 fn identity_kind(kind: IdentityKind) -> &'static str {
     match kind {
         IdentityKind::SoftwareSigner => "software_signer",
@@ -528,7 +849,7 @@ fn provider_type(provider: ProviderType) -> Result<&'static str, AuthorizationEr
     match provider {
         ProviderType::Software => Ok("software"),
         ProviderType::SevSnp => Ok("sev_snp"),
-        _ => Err(AuthorizationError::Denied),
+        _ => Err(AuthorizationError::RunnerNotAuthorized),
     }
 }
 async fn transition(
@@ -555,6 +876,6 @@ async fn transition(
     if done == Some(true) {
         Ok(())
     } else {
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     }
 }

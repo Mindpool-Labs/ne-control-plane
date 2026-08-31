@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use cp_api::auth::ClientPrincipal;
 use cp_api::authorization::{
     AttestationBindingSelector, AuthorizationError, CertificateFingerprint, GrantId,
@@ -14,12 +15,20 @@ use cp_api::authorization::{
     WorkspaceId,
 };
 use cp_attestation::{
-    EvidenceRequest, Measurement, Nonce, ProviderType, SealingPolicy, SealingTrustAnchor,
-    VerifiedAttestationIdentity, verify_runner_evidence,
+    Evidence, EvidenceRequest, Measurement, Nonce, Proof, ProviderType, SealingPolicy,
+    SealingTrustAnchor, VerifiedAttestationIdentity, verify_runner_evidence,
 };
 use cp_postgres::PostgresAuthorizationStore;
 use ed25519_dalek::SigningKey;
 use ne_attestation::{AttestationProvider, SoftwareProvider};
+use p384::ecdsa::signature::RandomizedSigner as _;
+use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
+use p384::pkcs8::DecodePrivateKey as _;
+use rand::rngs::OsRng;
+use rcgen::{CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P384_SHA384};
+use rsa::signature::SignatureEncoding as _;
+use rsa::traits::PublicKeyParts as _;
+use sha2::{Digest, Sha256, Sha512};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::Barrier;
 use tokio::time::{Duration, sleep, timeout};
@@ -173,7 +182,10 @@ impl SnapshotRaceDatabase {
             .expect("hold snapshot race gate");
     }
 
-    async fn wait_for_both_snapshot_inserts(&self) {
+    /// The recorder's lifecycle locks serialize same-runner requests before
+    /// the snapshot insert. Observing one blocked insert is therefore the
+    /// deterministic gate; the second request runs after the first commits.
+    async fn wait_for_snapshot_insert(&self) {
         timeout(Duration::from_secs(5), async {
             loop {
                 let waiting: i64 = sqlx::query_scalar(
@@ -184,14 +196,14 @@ impl SnapshotRaceDatabase {
                 .fetch_one(&self.admin)
                 .await
                 .expect("observe race waiters");
-                if waiting == 2 {
+                if waiting >= 1 {
                     return;
                 }
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("both snapshot inserts wait at the test gate");
+        .expect("one snapshot insert waits at the test gate");
     }
 
     async fn release_snapshot_insert_gate(&self) {
@@ -242,9 +254,272 @@ fn verified_software_identity(seed: u8, nonce_byte: u8) -> VerifiedAttestationId
         .expect("generated software evidence verifies")
 }
 
+struct SyntheticSnpChain {
+    vcek_signing_key: P384SigningKey,
+    vcek_chain: Vec<u8>,
+    ark_der: Vec<u8>,
+}
+
+fn synthetic_snp_chain() -> SyntheticSnpChain {
+    let root_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let mut root_params = CertificateParams::new(vec!["ne-test-ark".to_owned()]).unwrap();
+    root_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let root = root_params.self_signed(&root_key).unwrap();
+    let intermediate_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let mut intermediate_params = CertificateParams::new(vec!["ne-test-ask".to_owned()]).unwrap();
+    intermediate_params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let intermediate = intermediate_params
+        .signed_by(&intermediate_key, &root, &root_key)
+        .unwrap();
+    let vcek_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let vcek_params = CertificateParams::new(vec!["ne-test-vcek".to_owned()]).unwrap();
+    let vcek = vcek_params
+        .signed_by(&vcek_key, &intermediate, &intermediate_key)
+        .unwrap();
+    SyntheticSnpChain {
+        vcek_signing_key: P384SigningKey::from_pkcs8_der(&vcek_key.serialize_der()).unwrap(),
+        vcek_chain: [vcek.der().as_ref(), intermediate.der().as_ref()].concat(),
+        ark_der: root.der().to_vec(),
+    }
+}
+
+fn snp_policy(chain: &SyntheticSnpChain) -> SealingPolicy {
+    SealingPolicy {
+        accept_provider_types: vec![ProviderType::SevSnp],
+        freshness_seconds: 300,
+        trust_anchor: SealingTrustAnchor::SevSnp {
+            amd_product_root_der: chain.ark_der.clone(),
+            expected_host_cvm_meas: None,
+            min_tcb: 0,
+            guest_policy: 0,
+        },
+        expected_measurement: None,
+    }
+}
+
+fn sign_snp_report(report: &mut [u8], key: &P384SigningKey) {
+    let signature: P384Signature = key.sign_with_rng(
+        &mut OsRng,
+        ne_attestation::snp_report::signed_bytes(report).unwrap(),
+    );
+    let bytes = signature.to_bytes();
+    let (r, s) = bytes.split_at(48);
+    let mut signature = [0u8; 512];
+    let mut field = [0u8; 72];
+    field[24..].copy_from_slice(r);
+    field.reverse();
+    signature[..72].copy_from_slice(&field);
+    field = [0u8; 72];
+    field[24..].copy_from_slice(s);
+    field.reverse();
+    signature[72..144].copy_from_slice(&field);
+    report[ne_attestation::snp_report::SIGNED_LEN..].copy_from_slice(&signature);
+}
+
+fn direct_snp_identity(
+    chain: &SyntheticSnpChain,
+    nonce_byte: u8,
+    chip: u8,
+    report_id: u8,
+) -> VerifiedAttestationIdentity {
+    let nonce = Nonce::new(vec![nonce_byte; 32]).unwrap();
+    let request = EvidenceRequest {
+        workspace_id: "workspace-evidence".to_owned(),
+        measurement: Measurement([0x55; 32]),
+        nonce: nonce.clone(),
+    };
+    let report_data = ne_attestation::canonical_report_data(ProviderType::SevSnp, &request, NOW);
+    let mut report = vec![0u8; ne_attestation::snp_report::REPORT_SIZE];
+    report[0x50..0x90].copy_from_slice(&Sha512::digest(&report_data));
+    report[0x140..0x160].copy_from_slice(&[report_id; 32]);
+    report[0x1A0..0x1E0].copy_from_slice(&[chip; 64]);
+    sign_snp_report(&mut report, &chain.vcek_signing_key);
+    let evidence = Evidence {
+        provider_type: ProviderType::SevSnp,
+        workspace_id: request.workspace_id,
+        measurement: request.measurement,
+        nonce: nonce.as_bytes().to_vec(),
+        issued_at: NOW,
+        report_data,
+        proof: Proof::SevSnp {
+            report,
+            vcek_cert_chain: chain.vcek_chain.clone(),
+        },
+    };
+    verify_runner_evidence(&snp_policy(chain), &evidence, &nonce, NOW).unwrap()
+}
+
+fn azure_snp_identity(
+    chain: &SyntheticSnpChain,
+    nonce_byte: u8,
+    ak: rsa::RsaPrivateKey,
+) -> VerifiedAttestationIdentity {
+    let nonce = Nonce::new(vec![nonce_byte; 32]).unwrap();
+    let public = ak.to_public_key();
+    let modulus: [u8; 256] = public.n().to_bytes_be().try_into().unwrap();
+    let var_data = format!(
+        r#"{{"keys":[{{"kid":"HCLAkPub","kty":"RSA","e":"AQAB","n":"{}"}}]}}"#,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(modulus)
+    )
+    .into_bytes();
+    let request = EvidenceRequest {
+        workspace_id: "workspace-evidence".to_owned(),
+        measurement: Measurement([0x55; 32]),
+        nonce: nonce.clone(),
+    };
+    let report_data = ne_attestation::canonical_report_data(ProviderType::SevSnp, &request, NOW);
+    let mut report = vec![0u8; ne_attestation::snp_report::REPORT_SIZE];
+    report[0x50..0x70].copy_from_slice(&Sha256::digest(&var_data));
+    report[0x140..0x160].copy_from_slice(&[0x73; 32]);
+    report[0x1A0..0x1E0].copy_from_slice(&[0x72; 64]);
+    sign_snp_report(&mut report, &chain.vcek_signing_key);
+    let mut quote_msg = Vec::new();
+    quote_msg.extend_from_slice(&0xFF54_4347u32.to_be_bytes());
+    quote_msg.extend_from_slice(&0x8018u16.to_be_bytes());
+    quote_msg.extend_from_slice(&34u16.to_be_bytes());
+    quote_msg.extend_from_slice(&[0u8; 34]);
+    quote_msg.extend_from_slice(&32u16.to_be_bytes());
+    quote_msg.extend_from_slice(&Sha256::digest(&report_data));
+    let quote_sig = rsa::pkcs1v15::SigningKey::<Sha256>::new(ak)
+        .sign_with_rng(&mut rand::thread_rng(), &quote_msg)
+        .to_bytes()
+        .to_vec();
+    let mut tpm_public = Vec::new();
+    tpm_public.extend_from_slice(&0x0001u16.to_be_bytes());
+    tpm_public.extend_from_slice(&0x000Bu16.to_be_bytes());
+    tpm_public.extend_from_slice(&0x0005_0472u32.to_be_bytes());
+    tpm_public.extend_from_slice(&0u16.to_be_bytes());
+    tpm_public.extend_from_slice(&0x0010u16.to_be_bytes());
+    tpm_public.extend_from_slice(&0x0014u16.to_be_bytes());
+    tpm_public.extend_from_slice(&0x000Bu16.to_be_bytes());
+    tpm_public.extend_from_slice(&2048u16.to_be_bytes());
+    tpm_public.extend_from_slice(&0u32.to_be_bytes());
+    tpm_public.extend_from_slice(&256u16.to_be_bytes());
+    tpm_public.extend_from_slice(&modulus);
+    let public_size = u16::try_from(tpm_public.len()).unwrap();
+    let mut ak_pub_tpm2b = public_size.to_be_bytes().to_vec();
+    ak_pub_tpm2b.extend_from_slice(&tpm_public);
+    let evidence = Evidence {
+        provider_type: ProviderType::SevSnp,
+        workspace_id: request.workspace_id,
+        measurement: request.measurement,
+        nonce: nonce.as_bytes().to_vec(),
+        issued_at: NOW,
+        report_data,
+        proof: Proof::SevSnpAzure {
+            report,
+            vcek_cert_chain: chain.vcek_chain.clone(),
+            var_data,
+            ak_pub_tpm2b,
+            quote_msg,
+            quote_sig,
+        },
+    };
+    verify_runner_evidence(&snp_policy(chain), &evidence, &nonce, NOW).unwrap()
+}
+
 fn binding_selector(identity: &VerifiedAttestationIdentity) -> AttestationBindingSelector {
     AttestationBindingSelector::new(identity.provider_type(), *identity.sha256())
         .expect("verified identity has a supported provider")
+}
+
+async fn assert_store_identity_substitution_denied(
+    label: &str,
+    enrolled: VerifiedAttestationIdentity,
+    substituted: VerifiedAttestationIdentity,
+) {
+    let store = migrated_store().await;
+    let tenant = TenantId::new(format!("tenant-identity-{label}")).unwrap();
+    let runner = RunnerId::new(format!("runner-identity-{label}")).unwrap();
+    let fingerprint = CertificateFingerprint::new([0x70; 32]);
+    let policy = [0x71; 32];
+    let snapshot = SnapshotId::new(format!("snapshot-identity-{label}")).unwrap();
+    let source = WorkspaceId::new(format!("source-identity-{label}")).unwrap();
+    let destination = WorkspaceId::new(format!("destination-identity-{label}")).unwrap();
+    let grant = GrantId::new(format!("grant-identity-{label}")).unwrap();
+    store.create_tenant(&tenant, NOW).await.unwrap();
+    store.create_runner(&tenant, &runner, NOW).await.unwrap();
+    store
+        .add_certificate(&tenant, &runner, fingerprint, NOW)
+        .await
+        .unwrap();
+    store
+        .add_attestation_binding(&tenant, &runner, &policy, &enrolled, NOW)
+        .await
+        .unwrap();
+    let capability = store
+        .resolve_active_runner(
+            &ClientPrincipal::from_fingerprint(*fingerprint.as_bytes()),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let binding = NewSnapshotBinding::new(snapshot.clone(), source, [0x72; 32], policy);
+    store
+        .record_snapshot_binding(&capability, &binding, NOW)
+        .await
+        .unwrap();
+    store
+        .issue_grant(
+            &grant,
+            &tenant,
+            &runner,
+            &snapshot,
+            &destination,
+            NOW,
+            NOW + 100,
+            NOW,
+        )
+        .await
+        .unwrap();
+    let release =
+        ReleaseAuthorization::new(&snapshot, &destination, &[0x72; 32], &policy, &substituted);
+
+    assert_eq!(
+        store
+            .authorize_release(&capability, &release, NOW + 1)
+            .await,
+        Err(AuthorizationError::RunnerNotAuthorized),
+        "{label}"
+    );
+}
+
+/// The release store compares the verified identity kind and hash exactly;
+/// software, direct SNP, and Azure vTPM evidence B cannot use identity A's
+/// active policy binding.
+#[tokio::test]
+async fn verified_identity_substitution_is_denied_for_all_evidence_forms() {
+    assert_store_identity_substitution_denied(
+        "software",
+        verified_software_identity(0x73, 0x74),
+        verified_software_identity(0x75, 0x76),
+    )
+    .await;
+
+    let direct_chain = synthetic_snp_chain();
+    assert_store_identity_substitution_denied(
+        "direct-snp",
+        direct_snp_identity(&direct_chain, 0x77, 0x78, 0x79),
+        direct_snp_identity(&direct_chain, 0x7a, 0x7b, 0x7c),
+    )
+    .await;
+
+    let azure_chain = synthetic_snp_chain();
+    let mut rng = rand::thread_rng();
+    assert_store_identity_substitution_denied(
+        "azure-vtpm",
+        azure_snp_identity(
+            &azure_chain,
+            0x7d,
+            rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap(),
+        ),
+        azure_snp_identity(
+            &azure_chain,
+            0x7e,
+            rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap(),
+        ),
+    )
+    .await;
 }
 
 struct ReleaseFixture {
@@ -372,13 +647,13 @@ async fn only_an_active_tenant_runner_and_certificate_resolve() {
     store.suspend_runner(&runner, 11).await.unwrap();
     assert_eq!(
         store.resolve_active_runner(&principal, 11).await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     store.activate_runner(&runner, 12).await.unwrap();
     store.revoke_certificate(fingerprint, 13).await.unwrap();
     assert_eq!(
         store.resolve_active_runner(&principal, 13).await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -414,7 +689,7 @@ async fn exact_administrative_enrollment_is_idempotent_and_grant_ttl_is_bounded(
         store
             .record_snapshot_binding(&authorized, &binding, 10)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::PolicyNotAuthorized)
     );
     assert_eq!(
         store
@@ -528,19 +803,19 @@ async fn administrative_retries_ignore_created_at_but_preserve_immutable_fields(
 
     assert_eq!(
         store.create_runner(&other_tenant, &runner, NOW + 11).await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         store
             .add_certificate(&tenant, &other_runner, fingerprint, NOW + 11)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         store
             .add_attestation_binding(&other_tenant, &runner, &policy, &identity, NOW + 11)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         store
@@ -555,7 +830,7 @@ async fn administrative_retries_ignore_created_at_but_preserve_immutable_fields(
                 NOW + 11,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -578,7 +853,7 @@ async fn administrative_creates_require_an_active_tenant_and_runner() {
                 NOW + 2,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         fixture
@@ -591,7 +866,7 @@ async fn administrative_creates_require_an_active_tenant_and_runner() {
                 NOW + 2,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         fixture
@@ -607,7 +882,7 @@ async fn administrative_creates_require_an_active_tenant_and_runner() {
                 NOW + 2,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -646,7 +921,7 @@ async fn exact_grant_retry_succeeds_but_changed_grant_is_denied() {
                 NOW,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -673,7 +948,7 @@ async fn certificate_revocation_is_idempotent_and_unknown_certificate_is_denied(
             .store
             .revoke_certificate(CertificateFingerprint::new([0x91; 32]), NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -726,7 +1001,7 @@ async fn policy_binding_rejects_a_development_capability() {
         store
             .require_policy_binding(&development_capability, &policy, NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -756,8 +1031,336 @@ async fn policy_binding_rechecks_the_resolved_certificate_state() {
         store
             .require_policy_binding(&capability, &policy, NOW + 2)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
+}
+
+/// A revoked identity for one policy must not shadow another active identity
+/// for that same runner and policy. Authorization is existential over active
+/// bindings, never a nondeterministic single-row lookup.
+#[tokio::test]
+async fn an_active_policy_binding_survives_a_peer_identity_revocation() {
+    let store = migrated_store().await;
+    let tenant = TenantId::new("tenant-policy-peer").unwrap();
+    let runner = RunnerId::new("runner-policy-peer").unwrap();
+    let fingerprint = CertificateFingerprint::new([0x3a; 32]);
+    let policy = [0x3b; 32];
+    let revoked = verified_software_identity(0x3c, 0x3d);
+    let active = verified_software_identity(0x3e, 0x3f);
+    let principal = enrolled_store(&store, &tenant, &runner, fingerprint, policy, revoked).await;
+    store
+        .add_attestation_binding(&tenant, &runner, &policy, &active, NOW)
+        .await
+        .unwrap();
+    store
+        .revoke_attestation_binding(
+            &tenant,
+            &runner,
+            &policy,
+            &binding_selector(&revoked),
+            NOW + 1,
+        )
+        .await
+        .unwrap();
+    let capability = store
+        .resolve_active_runner(&principal, NOW + 2)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .require_policy_binding(&capability, &policy, NOW + 2)
+            .await,
+        Ok(())
+    );
+    let binding = NewSnapshotBinding::new(
+        SnapshotId::new("snapshot-policy-peer").unwrap(),
+        WorkspaceId::new("workspace-policy-peer").unwrap(),
+        [0x40; 32],
+        policy,
+    );
+    assert_eq!(
+        store
+            .record_snapshot_binding(&capability, &binding, NOW + 2)
+            .await,
+        Ok(())
+    );
+}
+
+/// Lifecycle writers serialize with `record_snapshot_binding` on the exact
+/// authorization rows. The recorder may win and commit before a later
+/// revocation, but once revocation wins no later recorder can insert.
+#[tokio::test]
+async fn snapshot_recording_serializes_with_every_lifecycle_revocation() {
+    #[derive(Clone, Copy)]
+    enum Revocation {
+        Tenant,
+        Runner,
+        Certificate,
+        Binding,
+    }
+
+    for (label, revocation) in [
+        ("tenant", Revocation::Tenant),
+        ("runner", Revocation::Runner),
+        ("certificate", Revocation::Certificate),
+        ("binding", Revocation::Binding),
+    ] {
+        let (store, pool) = migrated_store_and_pool().await;
+        let tenant = TenantId::new(format!("tenant-race-{label}")).unwrap();
+        let runner = RunnerId::new(format!("runner-race-{label}")).unwrap();
+        let fingerprint = CertificateFingerprint::new([0x50; 32]);
+        let policy = [0x51; 32];
+        let identity = verified_software_identity(0x52, 0x53);
+        let principal =
+            enrolled_store(&store, &tenant, &runner, fingerprint, policy, identity).await;
+        let capability = store.resolve_active_runner(&principal, NOW).await.unwrap();
+        let binding = NewSnapshotBinding::new(
+            SnapshotId::new(format!("snapshot-race-{label}")).unwrap(),
+            WorkspaceId::new(format!("workspace-race-{label}")).unwrap(),
+            [0x54; 32],
+            policy,
+        );
+
+        sqlx::query(
+            "CREATE FUNCTION wait_for_lifecycle_race() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_advisory_xact_lock(1313165890); RETURN NEW; END; $$",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER lifecycle_race_gate BEFORE INSERT ON snapshot_bindings \
+             FOR EACH ROW EXECUTE FUNCTION wait_for_lifecycle_race()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let schema: String = sqlx::query_scalar("SELECT current_schema()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let database_url = test_database_url();
+        let separator = if database_url.contains('?') { '&' } else { '?' };
+        let recorder_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "{database_url}{separator}options%5Bsearch_path%5D={schema}&application_name=lifecycle-recorder-{label}"
+            ))
+            .await
+            .unwrap();
+        let writer_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "{database_url}{separator}options%5Bsearch_path%5D={schema}&application_name=lifecycle-writer-{label}"
+            ))
+            .await
+            .unwrap();
+        let mut gate = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(1313165890)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        let advisory_lock: (i32, i32, i32, i32) = sqlx::query_as(
+            "SELECT database::int4, classid::int4, objid::int4, objsubid::int4 FROM pg_locks \
+             WHERE pid = $1 AND locktype = 'advisory' AND granted",
+        )
+        .bind(gate_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let recorder_pid: i32 =
+            sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE application_name = $1")
+                .bind(format!("lifecycle-recorder-{label}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let writer_pid: i32 =
+            sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE application_name = $1")
+                .bind(format!("lifecycle-writer-{label}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let recorder_store = PostgresAuthorizationStore::new(recorder_pool.clone());
+        let recorder = tokio::spawn(async move {
+            recorder_store
+                .record_snapshot_binding(&capability, &binding, NOW)
+                .await
+        });
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let recorder_waits_on_gate: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                     WHERE pid = $1 AND locktype = 'advisory' AND database = $2 \
+                     AND classid = $3 AND objid = $4 AND objsubid = $5 AND NOT granted \
+                     AND $6 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(recorder_pid)
+                .bind(advisory_lock.0)
+                .bind(advisory_lock.1)
+                .bind(advisory_lock.2)
+                .bind(advisory_lock.3)
+                .bind(gate_pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if recorder_waits_on_gate {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let writer_store = PostgresAuthorizationStore::new(writer_pool.clone());
+        let writer_tenant = tenant.clone();
+        let writer_runner = runner.clone();
+        let writer = tokio::spawn(async move {
+            match revocation {
+                Revocation::Tenant => writer_store.disable_tenant(&writer_tenant, NOW + 1).await,
+                Revocation::Runner => writer_store.revoke_runner(&writer_runner, NOW + 1).await,
+                Revocation::Certificate => {
+                    writer_store.revoke_certificate(fingerprint, NOW + 1).await
+                }
+                Revocation::Binding => {
+                    writer_store
+                        .revoke_attestation_binding(
+                            &writer_tenant,
+                            &writer_runner,
+                            &policy,
+                            &binding_selector(&identity),
+                            NOW + 1,
+                        )
+                        .await
+                }
+            }
+        });
+        let writer_blocked = timeout(Duration::from_secs(5), async {
+            loop {
+                let writer_waits_on_recorder: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE pid = $1 AND $2 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(writer_pid)
+                .bind(recorder_pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if writer_waits_on_recorder {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            writer_blocked.is_ok(),
+            "{label} writer was not blocked by the recorder"
+        );
+        sqlx::query("SELECT pg_advisory_unlock(1313165890)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        drop(gate);
+        assert_eq!(recorder.await.unwrap(), Ok(()), "{label}");
+        assert_eq!(writer.await.unwrap(), Ok(()), "{label}");
+        recorder_pool.close().await;
+        writer_pool.close().await;
+    }
+}
+
+/// Once any lifecycle revocation has committed, a capability resolved before
+/// it cannot persist a new snapshot binding. This is the inverse winner case
+/// to the race test above, where the recorder holds the canonical row locks.
+#[tokio::test]
+async fn committed_lifecycle_revocation_prevents_snapshot_recording() {
+    enum Revocation {
+        Tenant,
+        Runner,
+        Certificate,
+        Binding,
+    }
+
+    for (label, revocation, expected) in [
+        (
+            "tenant",
+            Revocation::Tenant,
+            AuthorizationError::TenantNotAuthorized,
+        ),
+        (
+            "runner",
+            Revocation::Runner,
+            AuthorizationError::RunnerNotAuthorized,
+        ),
+        (
+            "certificate",
+            Revocation::Certificate,
+            AuthorizationError::RunnerNotAuthorized,
+        ),
+        (
+            "binding",
+            Revocation::Binding,
+            AuthorizationError::PolicyNotAuthorized,
+        ),
+    ] {
+        let (store, pool) = migrated_store_and_pool().await;
+        let tenant = TenantId::new(format!("tenant-revoked-{label}")).unwrap();
+        let runner = RunnerId::new(format!("runner-revoked-{label}")).unwrap();
+        let fingerprint = CertificateFingerprint::new([0x55; 32]);
+        let policy = [0x56; 32];
+        let identity = verified_software_identity(0x57, 0x58);
+        let principal =
+            enrolled_store(&store, &tenant, &runner, fingerprint, policy, identity).await;
+        let capability = store.resolve_active_runner(&principal, NOW).await.unwrap();
+
+        match revocation {
+            Revocation::Tenant => store.disable_tenant(&tenant, NOW + 1).await.unwrap(),
+            Revocation::Runner => store.revoke_runner(&runner, NOW + 1).await.unwrap(),
+            Revocation::Certificate => store
+                .revoke_certificate(fingerprint, NOW + 1)
+                .await
+                .unwrap(),
+            Revocation::Binding => store
+                .revoke_attestation_binding(
+                    &tenant,
+                    &runner,
+                    &policy,
+                    &binding_selector(&identity),
+                    NOW + 1,
+                )
+                .await
+                .unwrap(),
+        }
+        let snapshot = SnapshotId::new(format!("snapshot-revoked-{label}")).unwrap();
+        let binding = NewSnapshotBinding::new(
+            snapshot.clone(),
+            WorkspaceId::new(format!("workspace-revoked-{label}")).unwrap(),
+            [0x59; 32],
+            policy,
+        );
+
+        assert_eq!(
+            store
+                .record_snapshot_binding(&capability, &binding, NOW + 2)
+                .await,
+            Err(expected),
+            "{label}"
+        );
+        let persisted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM snapshot_bindings WHERE snapshot_id = $1)",
+        )
+        .bind(snapshot.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!persisted, "{label}");
+    }
 }
 
 /// Detects snapshot reuse that changes an immutable authorization field.
@@ -784,12 +1387,30 @@ async fn snapshot_bindings_are_exactly_idempotent_and_global_conflicts() {
         [5u8; 32],
         policy,
     );
+    assert_eq!(
+        store.check_snapshot_binding(&authorized, &exact, 10).await,
+        Ok(())
+    );
     store
         .record_snapshot_binding(&authorized, &exact, 11)
         .await
         .unwrap();
+    assert_eq!(
+        store.check_snapshot_binding(&authorized, &exact, 12).await,
+        Ok(())
+    );
     store
         .record_snapshot_binding(&authorized, &exact, 12)
+        .await
+        .unwrap();
+    store
+        .add_attestation_binding(
+            &tenant,
+            &runner,
+            &[7u8; 32],
+            &verified_software_identity(0x04, 0x14),
+            12,
+        )
         .await
         .unwrap();
 
@@ -815,6 +1436,12 @@ async fn snapshot_bindings_are_exactly_idempotent_and_global_conflicts() {
     ] {
         assert_eq!(
             store
+                .check_snapshot_binding(&authorized, &changed, 13)
+                .await,
+            Err(AuthorizationError::SnapshotBindingConflict)
+        );
+        assert_eq!(
+            store
                 .record_snapshot_binding(&authorized, &changed, 13)
                 .await,
             Err(AuthorizationError::SnapshotBindingConflict)
@@ -838,9 +1465,15 @@ async fn snapshot_bindings_are_exactly_idempotent_and_global_conflicts() {
         .unwrap();
     assert_eq!(
         store
+            .check_snapshot_binding(&other_authorized, &exact, 13)
+            .await,
+        Err(AuthorizationError::SnapshotNotAuthorized)
+    );
+    assert_eq!(
+        store
             .record_snapshot_binding(&other_authorized, &exact, 13)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::SnapshotNotAuthorized)
     );
 }
 
@@ -873,7 +1506,7 @@ async fn exact_attestation_binding_is_idempotent_but_revoke_blocks_snapshot_inse
         store
             .record_snapshot_binding(&authorized, &binding, 12)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::PolicyNotAuthorized)
     );
 }
 
@@ -896,19 +1529,19 @@ async fn attestation_unbind_selector_is_exact_idempotent_and_fails_closed() {
         store
             .revoke_attestation_binding(&tenant, &runner, &policy, &wrong_provider, NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         store
             .revoke_attestation_binding(&tenant, &runner, &[0x3c; 32], &exact, NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         store
             .revoke_attestation_binding(&tenant, &runner, &policy, &wrong_identity, NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         store
@@ -976,7 +1609,7 @@ async fn conflicting_snapshot_race_has_one_winner() {
             .record_snapshot_binding(&authorized, &two, 11)
             .await
     });
-    database.wait_for_both_snapshot_inserts().await;
+    database.wait_for_snapshot_insert().await;
     database.release_snapshot_insert_gate().await;
     let results = [first.await.unwrap(), second.await.unwrap()];
     database.teardown().await;
@@ -1037,7 +1670,7 @@ async fn concurrent_exact_snapshot_inserts_are_idempotent() {
             .record_snapshot_binding(&authorized, &binding, NOW)
             .await
     });
-    database.wait_for_both_snapshot_inserts().await;
+    database.wait_for_snapshot_insert().await;
     database.release_snapshot_insert_gate().await;
     let results = [first.await.unwrap(), second.await.unwrap()];
     database.teardown().await;
@@ -1150,12 +1783,13 @@ async fn stale_capability_cannot_persist_snapshot(revocation: StaleCapabilityRev
     let identity = verified_software_identity(0x79, 0x7a);
     let principal = enrolled_store(&store, &tenant, &runner, fingerprint, policy, identity).await;
     let capability = store.resolve_active_runner(&principal, NOW).await.unwrap();
-    match revocation {
+    let expected = match revocation {
         StaleCapabilityRevocation::Certificate => {
             store
                 .revoke_certificate(fingerprint, NOW + 1)
                 .await
                 .unwrap();
+            AuthorizationError::RunnerNotAuthorized
         }
         StaleCapabilityRevocation::AttestationBinding => {
             store
@@ -1168,8 +1802,9 @@ async fn stale_capability_cannot_persist_snapshot(revocation: StaleCapabilityRev
                 )
                 .await
                 .unwrap();
+            AuthorizationError::PolicyNotAuthorized
         }
-    }
+    };
     let snapshot = SnapshotId::new("snapshot-stale-wrap").unwrap();
     let binding = NewSnapshotBinding::new(
         snapshot.clone(),
@@ -1177,11 +1812,20 @@ async fn stale_capability_cannot_persist_snapshot(revocation: StaleCapabilityRev
         [0x7b; 32],
         policy,
     );
+    // The inexpensive pre-wrap check is also a request-time authorization
+    // boundary. It must not let a capability resolved before a lifecycle
+    // transition reach KMS.
+    assert_eq!(
+        store
+            .check_snapshot_binding(&capability, &binding, NOW + 2)
+            .await,
+        Err(expected)
+    );
     assert_eq!(
         store
             .record_snapshot_binding(&capability, &binding, NOW + 2)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(expected)
     );
     let persisted: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM snapshot_bindings WHERE snapshot_id = $1)",
@@ -1191,6 +1835,55 @@ async fn stale_capability_cannot_persist_snapshot(revocation: StaleCapabilityRev
     .await
     .unwrap();
     assert!(!persisted);
+}
+
+/// A stale runner capability has one stable denial class at every wrap-time
+/// authorization boundary. The state belongs to the authenticated runner, so
+/// reporting a disabled tenant does not create an existence oracle.
+#[tokio::test]
+async fn check_snapshot_binding_rechecks_runner_and_tenant_lifecycle() {
+    for (name, disable_tenant, expected) in [
+        (
+            "suspended-runner",
+            false,
+            AuthorizationError::RunnerNotAuthorized,
+        ),
+        (
+            "disabled-tenant",
+            true,
+            AuthorizationError::TenantNotAuthorized,
+        ),
+    ] {
+        let fixture = ReleaseFixture::new(name).await;
+        let runner = fixture.authorized_runner().await;
+        if disable_tenant {
+            fixture
+                .store
+                .disable_tenant(&fixture.tenant, NOW + 1)
+                .await
+                .unwrap();
+        } else {
+            fixture
+                .store
+                .suspend_runner(&fixture.runner, NOW + 1)
+                .await
+                .unwrap();
+        }
+        let binding = NewSnapshotBinding::new(
+            fixture.snapshot.clone(),
+            WorkspaceId::new(format!("workspace-{name}")).unwrap(),
+            fixture.manifest,
+            fixture.policy,
+        );
+        assert_eq!(
+            fixture
+                .store
+                .check_snapshot_binding(&runner, &binding, NOW + 2)
+                .await,
+            Err(expected),
+            "{name}"
+        );
+    }
 }
 
 /// The post-KMS recheck denies a stale certificate capability and leaves no binding behind.
@@ -1231,41 +1924,61 @@ async fn release_requires_exact_verified_identity_and_durable_binding_matrix() {
     let changed_workspace = WorkspaceId::new("destination-other").unwrap();
     let changed_manifest = [0x48; 32];
     let changed_policy = [0x49; 32];
-    for request in [
-        ReleaseFixture::release_request(
-            &fixture.snapshot,
-            &fixture.destination_workspace,
-            &fixture.manifest,
-            &fixture.policy,
-            &changed_identity,
+    for (name, request, expected) in [
+        (
+            "identity not enrolled",
+            ReleaseFixture::release_request(
+                &fixture.snapshot,
+                &fixture.destination_workspace,
+                &fixture.manifest,
+                &fixture.policy,
+                &changed_identity,
+            ),
+            AuthorizationError::RunnerNotAuthorized,
         ),
-        ReleaseFixture::release_request(
-            &fixture.snapshot,
-            &fixture.destination_workspace,
-            &fixture.manifest,
-            &changed_policy,
-            &fixture.identity,
+        (
+            "policy differs from immutable snapshot",
+            ReleaseFixture::release_request(
+                &fixture.snapshot,
+                &fixture.destination_workspace,
+                &fixture.manifest,
+                &changed_policy,
+                &fixture.identity,
+            ),
+            AuthorizationError::SnapshotNotAuthorized,
         ),
-        ReleaseFixture::release_request(
-            &fixture.snapshot,
-            &fixture.destination_workspace,
-            &changed_manifest,
-            &fixture.policy,
-            &fixture.identity,
+        (
+            "manifest differs from immutable snapshot",
+            ReleaseFixture::release_request(
+                &fixture.snapshot,
+                &fixture.destination_workspace,
+                &changed_manifest,
+                &fixture.policy,
+                &fixture.identity,
+            ),
+            AuthorizationError::SnapshotNotAuthorized,
         ),
-        ReleaseFixture::release_request(
-            &changed_snapshot,
-            &fixture.destination_workspace,
-            &fixture.manifest,
-            &fixture.policy,
-            &fixture.identity,
+        (
+            "snapshot is absent",
+            ReleaseFixture::release_request(
+                &changed_snapshot,
+                &fixture.destination_workspace,
+                &fixture.manifest,
+                &fixture.policy,
+                &fixture.identity,
+            ),
+            AuthorizationError::SnapshotNotAuthorized,
         ),
-        ReleaseFixture::release_request(
-            &fixture.snapshot,
-            &changed_workspace,
-            &fixture.manifest,
-            &fixture.policy,
-            &fixture.identity,
+        (
+            "destination has no grant",
+            ReleaseFixture::release_request(
+                &fixture.snapshot,
+                &changed_workspace,
+                &fixture.manifest,
+                &fixture.policy,
+                &fixture.identity,
+            ),
+            AuthorizationError::RestoreNotAuthorized,
         ),
     ] {
         assert_eq!(
@@ -1273,7 +1986,8 @@ async fn release_requires_exact_verified_identity_and_durable_binding_matrix() {
                 .store
                 .authorize_release(&runner, &request, NOW + 150)
                 .await,
-            Err(AuthorizationError::Denied)
+            Err(expected),
+            "{name}"
         );
     }
 
@@ -1311,7 +2025,7 @@ async fn release_requires_exact_verified_identity_and_durable_binding_matrix() {
             .store
             .authorize_release(&peer_authorized, &request, NOW + 150)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RestoreNotAuthorized)
     );
 
     let other_tenant = TenantId::new("tenant-other").unwrap();
@@ -1354,7 +2068,7 @@ async fn release_requires_exact_verified_identity_and_durable_binding_matrix() {
             .store
             .authorize_release(&other_authorized, &request, NOW + 150)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::SnapshotNotAuthorized)
     );
 }
 
@@ -1434,7 +2148,7 @@ async fn grant_ttl_and_release_time_boundaries_are_enforced() {
                 .store
                 .authorize_release(&runner, &request, now)
                 .await,
-            Err(AuthorizationError::Denied)
+            Err(AuthorizationError::RestoreNotAuthorized)
         );
     }
 
@@ -1447,7 +2161,7 @@ async fn grant_ttl_and_release_time_boundaries_are_enforced() {
             .store
             .authorize_release(&runner, &request, NOW + 150)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RestoreNotAuthorized)
     );
     assert_eq!(
         fixture
@@ -1463,7 +2177,7 @@ async fn grant_ttl_and_release_time_boundaries_are_enforced() {
                 NOW,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -1489,11 +2203,11 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
             .store
             .authorize_release(&disabled_runner, &disabled_request, NOW + 150)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::TenantNotAuthorized)
     );
     assert_eq!(
         disabled.store.create_tenant(&disabled.tenant, NOW).await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 
     let runner_state = ReleaseFixture::new("runner-state").await;
@@ -1507,7 +2221,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
             .store
             .resolve_active_runner(&runner_state.principal, NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     runner_state
         .store
@@ -1543,7 +2257,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
             .store
             .authorize_release(&previously_resolved, &revoked_request, NOW + 150)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     for result in [
         runner_state
@@ -1555,7 +2269,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
             .suspend_runner(&runner_state.runner, NOW)
             .await,
     ] {
-        assert_eq!(result, Err(AuthorizationError::Denied));
+        assert_eq!(result, Err(AuthorizationError::RunnerNotAuthorized));
     }
 
     let certificate = ReleaseFixture::new("certificate-state").await;
@@ -1569,7 +2283,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
             .store
             .resolve_active_runner(&certificate.principal, NOW)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
     assert_eq!(
         certificate
@@ -1581,7 +2295,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
                 NOW
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 
     let attestation = ReleaseFixture::new("binding-state").await;
@@ -1609,7 +2323,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
             .store
             .authorize_release(&attestation_runner, &attestation_request, NOW + 150)
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::PolicyNotAuthorized)
     );
     assert_eq!(
         attestation
@@ -1622,7 +2336,7 @@ async fn lifecycle_state_matrix_blocks_release_and_enforces_terminal_states() {
                 NOW,
             )
             .await,
-        Err(AuthorizationError::Denied)
+        Err(AuthorizationError::RunnerNotAuthorized)
     );
 }
 
@@ -1698,6 +2412,7 @@ async fn request_time_database_outage_is_unavailable_without_driver_details() {
             .await
             .map(|_| ()),
         store.require_policy_binding(&runner, &policy, NOW).await,
+        store.check_snapshot_binding(&runner, &binding, NOW).await,
         store.record_snapshot_binding(&runner, &binding, NOW).await,
         store.authorize_release(&runner, &release, NOW).await,
     ];

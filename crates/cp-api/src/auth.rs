@@ -174,6 +174,14 @@ pub enum AuthMode {
     DevelopmentBearer(BearerToken),
 }
 
+impl AuthMode {
+    /// Whether this state was explicitly configured for local development.
+    #[must_use]
+    pub const fn is_development(&self) -> bool {
+        matches!(self, Self::DevelopmentBearer(_))
+    }
+}
+
 /// Authenticate one API request.
 ///
 /// Production accepts only the client principal injected by the TLS server.

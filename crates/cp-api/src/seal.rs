@@ -1,6 +1,6 @@
 //! The sealed-snapshot key-release endpoints.
 //!
-//! `POST /v1/seal/wrap-dek` at seal time, `POST /v1/seal/release-dek` at
+//! `POST /v2/seal/wrap-dek` at seal time, `POST /v2/seal/release-dek` at
 //! restore time. The wire contract is defined by the runtime client in
 //! `ne_seal::key_release_cp`; the structs below mirror it field for field.
 //!
@@ -26,6 +26,7 @@ use cp_kms::{BindingContext, WrappedDek};
 use zeroize::Zeroizing;
 
 use crate::auth::{ClientPrincipal, authenticate_request};
+use crate::authorization::{NewSnapshotBinding, ReleaseAuthorization, SnapshotId, WorkspaceId};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -83,7 +84,7 @@ pub fn validate_freshness_band(policy: &SealingPolicy) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// `POST /v1/seal/wrap-dek` request. Mirrors `ne_seal::key_release_cp::WrapReq`.
+/// `POST /v2/seal/wrap-dek` request. Mirrors `ne_seal::key_release_cp::WrapReq`.
 ///
 /// `Debug` is hand-written below: `dek_b64` is a plaintext data-encryption key
 /// in directly decodable form, and a derived `Debug` would put it in any log
@@ -94,6 +95,8 @@ pub struct WrapDekRequest {
     pub dek_b64: String,
     /// ULID/ID of the snapshot this DEK belongs to.
     pub snapshot_id: String,
+    /// Source workspace asserted by the enrolled runner.
+    pub workspace_id: String,
     /// Hex SHA-256 of the companion manifest's canonical bytes.
     pub manifest_canonical_sha256: String,
     /// The attestation policy the restore-time gate will enforce.
@@ -105,13 +108,14 @@ impl std::fmt::Debug for WrapDekRequest {
         f.debug_struct("WrapDekRequest")
             .field("dek_b64", &"<redacted>")
             .field("snapshot_id", &self.snapshot_id)
+            .field("workspace_id", &self.workspace_id)
             .field("manifest_canonical_sha256", &self.manifest_canonical_sha256)
             .field("policy", &self.policy)
             .finish()
     }
 }
 
-/// `POST /v1/seal/wrap-dek` response. Mirrors `ne_seal::key_release_cp::WrapOk`.
+/// `POST /v2/seal/wrap-dek` response. Mirrors `ne_seal::key_release_cp::WrapOk`.
 #[derive(Debug, serde::Serialize)]
 pub struct WrapDekResponse {
     /// Base64 of the AES-256-GCM ciphertext.
@@ -120,7 +124,7 @@ pub struct WrapDekResponse {
     pub wrap_nonce_b64: String,
 }
 
-/// `POST /v1/seal/release-dek` request. Mirrors
+/// `POST /v2/seal/release-dek` request. Mirrors
 /// `ne_seal::key_release_cp::ReleaseReq`.
 #[derive(Debug, serde::Deserialize)]
 pub struct ReleaseDekRequest {
@@ -142,7 +146,7 @@ pub struct ReleaseDekRequest {
     pub nonce_b64: String,
 }
 
-/// `POST /v1/seal/release-dek` response. Mirrors
+/// `POST /v2/seal/release-dek` response. Mirrors
 /// `ne_seal::key_release_cp::ReleaseOk`.
 ///
 /// Holds the base64 in a `Zeroizing<String>` and hand-writes both `Debug` and
@@ -212,7 +216,30 @@ fn decode_challenge_nonce(value: &str) -> Result<Nonce, ApiError> {
     })
 }
 
-/// `POST /v1/seal/wrap-dek`.
+fn decode_manifest_hash(value: &str) -> Result<[u8; 32], ApiError> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest(
+            "manifest_canonical_sha256 must be 64 lowercase hex characters".to_owned(),
+        ));
+    }
+    let mut hash = [0u8; 32];
+    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(pair)
+            .map_err(|_| ApiError::BadRequest("invalid manifest hash".to_owned()))?;
+        hash[index] = u8::from_str_radix(pair, 16)
+            .map_err(|_| ApiError::BadRequest("invalid manifest hash".to_owned()))?;
+    }
+    Ok(hash)
+}
+
+fn policy_hash(ctx: &BindingContext<'_>) -> Result<[u8; 32], ApiError> {
+    let associated_data = ctx.associated_data();
+    associated_data[associated_data.len().saturating_sub(32)..]
+        .try_into()
+        .map_err(|_| ApiError::Internal("invalid binding associated data".to_owned()))
+}
+
+/// `POST /v2/seal/wrap-dek`.
 ///
 /// Seal-time wrap. There is no attestation gate here: the caller is proving
 /// nothing yet, it is asking for a DEK to be bound to a policy that will be
@@ -227,28 +254,50 @@ pub async fn wrap_dek(
     headers: HeaderMap,
     Json(body): Json<WrapDekRequest>,
 ) -> Result<Json<WrapDekResponse>, ApiError> {
-    // validate
+    // ---- parse and bound input -----------------------------------------
     let dek = decode_dek("dek_b64", &body.dek_b64)?;
-    validate_freshness_band(&body.policy)?;
-    // Seal time is the last moment an unreconstructible trust anchor is still
-    // recoverable. After this returns, the runtime discards the plaintext and
-    // the policy is frozen inside the GCM associated data.
-    cp_attestation::validate_policy_anchor(&body.policy)?;
+    let snapshot_id = SnapshotId::new(body.snapshot_id.clone())?;
+    let workspace_id = WorkspaceId::new(body.workspace_id.clone())?;
+    let manifest_sha256 = decode_manifest_hash(&body.manifest_canonical_sha256)?;
     let ctx = BindingContext::new(
         &body.snapshot_id,
         &body.manifest_canonical_sha256,
         &body.policy,
     )?;
 
-    // auth
-    authenticate_request(
+    // ---- authenticate and resolve -------------------------------------
+    let principal = authenticate_request(
         &state.auth,
         principal.as_ref().map(|p| &p.0),
         bearer(&headers),
     )?;
+    let now = (state.now)();
+    let runner = state
+        .authorizer
+        .resolve_active_runner(&principal, now)
+        .await?;
 
-    // wrap — a dependency failure is a 503; other backend faults are 500.
+    // ---- policy and immutable snapshot precheck ------------------------
+    validate_freshness_band(&body.policy)?;
+    cp_attestation::validate_sealing_policy(&body.policy)?;
+    let policy_sha256 = policy_hash(&ctx)?;
+    state
+        .authorizer
+        .require_policy_binding(&runner, &policy_sha256, now)
+        .await?;
+    let binding =
+        NewSnapshotBinding::new(snapshot_id, workspace_id, manifest_sha256, policy_sha256);
+    state
+        .authorizer
+        .check_snapshot_binding(&runner, &binding, now)
+        .await?;
+
+    // ---- KMS then durable transactionally rechecked binding ------------
     let wrapped = state.kms.wrap(&dek, &ctx).await?;
+    state
+        .authorizer
+        .record_snapshot_binding(&runner, &binding, now)
+        .await?;
     let (ciphertext, nonce) = wrapped.into_wire();
 
     Ok(Json(WrapDekResponse {
@@ -257,7 +306,7 @@ pub async fn wrap_dek(
     }))
 }
 
-/// `POST /v1/seal/release-dek`.
+/// `POST /v2/seal/release-dek`.
 ///
 /// # The check order is load-bearing
 ///
@@ -283,13 +332,15 @@ pub async fn release_dek(
     headers: HeaderMap,
     Json(body): Json<ReleaseDekRequest>,
 ) -> Result<Json<ReleaseDekResponse>, ApiError> {
-    // ---- validate -------------------------------------------------------
+    // ---- parse and bound input -----------------------------------------
     let challenge = decode_challenge_nonce(&body.nonce_b64)?;
     let wrapped = WrappedDek::from_wire(
         decode_b64("wrapped_dek_b64", &body.wrapped_dek_b64)?,
         &decode_b64("wrap_nonce_b64", &body.wrap_nonce_b64)?,
     )?;
     validate_freshness_band(&body.policy)?;
+    let snapshot_id = SnapshotId::new(body.snapshot_id.clone())?;
+    let manifest_sha256 = decode_manifest_hash(&body.manifest_canonical_sha256)?;
     let ctx = BindingContext::new(
         &body.snapshot_id,
         &body.manifest_canonical_sha256,
@@ -306,16 +357,35 @@ pub async fn release_dek(
         ));
     }
 
-    // ---- auth -----------------------------------------------------------
-    authenticate_request(
+    // ---- authenticate and resolve -------------------------------------
+    let principal = authenticate_request(
         &state.auth,
         principal.as_ref().map(|p| &p.0),
         bearer(&headers),
     )?;
-
-    // ---- attestation gate (authoritative) -------------------------------
     let now = (state.now)();
-    cp_attestation::verify_against_sealing_policy(&body.policy, &body.evidence, &challenge, now)?;
+    let runner = state
+        .authorizer
+        .resolve_active_runner(&principal, now)
+        .await?;
+
+    // ---- verify evidence and authorize durable state -------------------
+    cp_attestation::validate_sealing_policy(&body.policy)?;
+    let identity =
+        cp_attestation::verify_runner_evidence(&body.policy, &body.evidence, &challenge, now)?;
+    let destination_workspace_id = WorkspaceId::new(body.evidence.workspace_id.clone())?;
+    let policy_sha256 = policy_hash(&ctx)?;
+    let authorization = ReleaseAuthorization::new(
+        &snapshot_id,
+        &destination_workspace_id,
+        &manifest_sha256,
+        &policy_sha256,
+        &identity,
+    );
+    state
+        .authorizer
+        .authorize_release(&runner, &authorization, now)
+        .await?;
 
     // ---- replay claim ---------------------------------------------------
     let expires_at = replay_expires_at(body.evidence.issued_at, body.policy.freshness_seconds);

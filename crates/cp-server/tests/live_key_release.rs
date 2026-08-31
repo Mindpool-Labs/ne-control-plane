@@ -86,7 +86,13 @@ async fn runtime_mtls_key_release_survives_live_dependency_transitions() -> Resu
     environment.replace_transit_token(&environment.invalid_transit_token_file)?;
     assert_wrap_unavailable(
         runtime
-            .wrap_dek(&DEK, SNAPSHOT_ID, MANIFEST_HASH, &policy)
+            .wrap_dek(
+                &DEK,
+                "integration-workspace",
+                SNAPSHOT_ID,
+                MANIFEST_HASH,
+                &policy,
+            )
             .await,
     )?;
     environment.replace_transit_token(&environment.next_transit_token_file)?;
@@ -561,7 +567,13 @@ async fn wrap_seal(
     policy: &SealingPolicy,
 ) -> Result<SealEnvelope> {
     let (wrapped_dek, wrap_nonce) = runtime
-        .wrap_dek(&DEK, SNAPSHOT_ID, MANIFEST_HASH, policy)
+        .wrap_dek(
+            &DEK,
+            "integration-workspace",
+            SNAPSHOT_ID,
+            MANIFEST_HASH,
+            policy,
+        )
         .await
         .context("wrap DEK with runtime client")?;
     Ok(SealEnvelope {
