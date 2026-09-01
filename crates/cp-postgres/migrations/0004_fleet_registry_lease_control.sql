@@ -1,0 +1,738 @@
+-- Fleet registry and lease authority. PostgreSQL is the sole durable source
+-- of runner identity, sessions, receipts, capacity, jobs, and leases.
+DO $fleet_setup$
+DECLARE
+    v_schema NAME := pg_catalog.current_schema();
+    v_schema_oid OID;
+    v_relation RECORD;
+    v_capability_role_unsafe BOOLEAN;
+BEGIN
+    IF v_schema IS NULL
+       OR v_schema IN ('pg_catalog', 'information_schema')
+       OR pg_catalog.to_regnamespace(v_schema::TEXT) IS NULL THEN
+        RAISE EXCEPTION 'fleet migration requires a valid application schema in search_path';
+    END IF;
+    v_schema_oid := pg_catalog.to_regnamespace(v_schema::TEXT);
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cp_server_runtime')
+       OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') THEN
+        RAISE EXCEPTION 'fleet migration requires the 0003 capability roles';
+    END IF;
+
+    -- Serialize the migration decision itself. A concurrent retry either sees
+    -- this complete schema or fails before it changes any existing object.
+    PERFORM pg_catalog.pg_advisory_xact_lock(1313165891);
+
+    SELECT bool_or(rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole
+                   OR rolreplication OR rolbypassrls OR rolinherit)
+    INTO v_capability_role_unsafe
+    FROM pg_catalog.pg_roles
+    WHERE rolname IN ('cp_server_runtime', 'cp_control_plane_owner');
+    IF COALESCE(v_capability_role_unsafe, true) THEN
+        RAISE EXCEPTION 'fleet migration requires safe capability roles';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_auth_members membership
+        JOIN pg_catalog.pg_roles capability_role ON capability_role.oid = membership.member
+        WHERE capability_role.rolname IN ('cp_server_runtime', 'cp_control_plane_owner')
+    ) THEN
+        RAISE EXCEPTION 'fleet migration requires capability roles without incoming memberships';
+    END IF;
+
+    -- Objects are created under the migration role before ownership transfer.
+    -- Do not let a caller's default ACL silently survive that transfer.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_default_acl default_acl
+        CROSS JOIN LATERAL pg_catalog.aclexplode(default_acl.defaclacl) privilege
+        WHERE default_acl.defaclrole = (
+                  SELECT oid FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER
+              )
+          AND default_acl.defaclnamespace IN (0, v_schema_oid)
+          AND default_acl.defaclobjtype IN ('r', 'f')
+    ) THEN
+        RAISE EXCEPTION 'fleet migration would inherit unsafe default privileges';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class relation_row
+        WHERE relation_row.relnamespace = v_schema_oid
+          AND relation_row.relname IN ('runner_process_instances', 'runner_sessions',
+              'runner_capacity_current', 'runner_poll_receipts', 'jobs', 'job_attempts')
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_proc function_row
+        WHERE function_row.pronamespace = v_schema_oid
+          AND function_row.proname IN ('cp_fleet_poll', 'cp_fleet_maintain',
+              'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range')
+    ) THEN
+        RAISE EXCEPTION 'fleet migration target already contains fleet objects';
+    END IF;
+
+    -- This is the only temporary schema CREATE grant. It is required for the
+    -- ownership transfer below and is revoked before this transaction commits.
+    EXECUTE pg_catalog.format('GRANT USAGE, CREATE ON SCHEMA %I TO cp_control_plane_owner', v_schema);
+
+    EXECUTE pg_catalog.format(
+        'ALTER TABLE %1$I.runners DROP CONSTRAINT runners_state_check;
+         ALTER TABLE %1$I.runners ADD CONSTRAINT runners_state_check
+         CHECK (state IN (''active'', ''draining'', ''suspended'', ''revoked''))',
+        v_schema
+    );
+
+    EXECUTE pg_catalog.format($fleet_tables$
+CREATE TABLE %1$I.runner_process_instances (
+    tenant_id TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    process_instance_id UUID NOT NULL,
+    first_seen_at TIMESTAMPTZ NOT NULL,
+    first_session_generation BIGINT NOT NULL CHECK (first_session_generation > 0),
+    last_session_generation BIGINT NOT NULL CHECK (last_session_generation >= first_session_generation),
+    closed_at TIMESTAMPTZ,
+    PRIMARY KEY (tenant_id, runner_id, process_instance_id),
+    FOREIGN KEY (runner_id, tenant_id) REFERENCES %1$I.runners(runner_id, tenant_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE %1$I.runner_sessions (
+    tenant_id TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    process_instance_id UUID NOT NULL,
+    session_id UUID NOT NULL,
+    session_generation BIGINT NOT NULL CHECK (session_generation > 0),
+    last_sequence BIGINT NOT NULL CHECK (last_sequence > 0),
+    opened_at TIMESTAMPTZ NOT NULL,
+    closed_at TIMESTAMPTZ,
+    close_reason TEXT,
+    PRIMARY KEY (tenant_id, runner_id, session_id),
+    UNIQUE (tenant_id, runner_id, session_generation),
+    FOREIGN KEY (tenant_id, runner_id, process_instance_id)
+        REFERENCES %1$I.runner_process_instances(tenant_id, runner_id, process_instance_id) ON DELETE RESTRICT,
+    CHECK ((closed_at IS NULL) = (close_reason IS NULL)),
+    CHECK (closed_at IS NULL OR closed_at >= opened_at)
+);
+CREATE UNIQUE INDEX runner_sessions_one_open_per_runner
+    ON %1$I.runner_sessions (tenant_id, runner_id) WHERE closed_at IS NULL;
+CREATE INDEX runner_sessions_current_lookup
+    ON %1$I.runner_sessions (tenant_id, runner_id, session_generation DESC) WHERE closed_at IS NULL;
+CREATE INDEX runner_sessions_cleanup_lookup
+    ON %1$I.runner_sessions (closed_at) WHERE closed_at IS NOT NULL;
+
+CREATE TABLE %1$I.runner_capacity_current (
+    tenant_id TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    session_id UUID NOT NULL,
+    session_generation BIGINT NOT NULL CHECK (session_generation > 0),
+    accepted_at TIMESTAMPTZ NOT NULL,
+    revision BIGINT NOT NULL CHECK (revision >= 0),
+    configured_workspace_ceiling INTEGER NOT NULL CHECK (configured_workspace_ceiling BETWEEN 0 AND 1000000),
+    registered_workspaces INTEGER NOT NULL CHECK (registered_workspaces BETWEEN 0 AND 1000000),
+    resident_workspaces INTEGER NOT NULL CHECK (resident_workspaces BETWEEN 0 AND 1000000),
+    runnable_workspaces INTEGER NOT NULL CHECK (runnable_workspaces BETWEEN 0 AND 1000000),
+    allocated_cpu_millicores BIGINT NOT NULL CHECK (allocated_cpu_millicores BETWEEN 0 AND 1000000000),
+    allocated_memory_bytes BIGINT NOT NULL CHECK (allocated_memory_bytes BETWEEN 0 AND 1125899906842624),
+    warm_pool_reserved_slots INTEGER NOT NULL CHECK (warm_pool_reserved_slots BETWEEN 0 AND 1000000),
+    profiles JSONB NOT NULL CHECK (jsonb_typeof(profiles) = 'array'),
+    operations JSONB NOT NULL CHECK (jsonb_typeof(operations) = 'array'),
+    PRIMARY KEY (tenant_id, runner_id),
+    FOREIGN KEY (tenant_id, runner_id, session_id)
+        REFERENCES %1$I.runner_sessions(tenant_id, runner_id, session_id) ON DELETE RESTRICT,
+    CHECK (runnable_workspaces <= registered_workspaces),
+    CHECK (registered_workspaces <= resident_workspaces),
+    CHECK (registered_workspaces + warm_pool_reserved_slots <= configured_workspace_ceiling)
+);
+CREATE INDEX runner_capacity_current_accepted_lookup
+    ON %1$I.runner_capacity_current (accepted_at);
+
+CREATE TABLE %1$I.runner_poll_receipts (
+    tenant_id TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    process_instance_id UUID NOT NULL,
+    request_id UUID NOT NULL,
+    sequence BIGINT NOT NULL CHECK (sequence > 0),
+    request_sha256 BYTEA NOT NULL CHECK (octet_length(request_sha256) = 32),
+    result_core JSONB NOT NULL,
+    accepted_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (tenant_id, runner_id, process_instance_id, request_id),
+    FOREIGN KEY (tenant_id, runner_id, process_instance_id)
+        REFERENCES %1$I.runner_process_instances(tenant_id, runner_id, process_instance_id) ON DELETE RESTRICT,
+    CHECK (expires_at > accepted_at)
+);
+CREATE INDEX runner_poll_receipts_expiry_lookup ON %1$I.runner_poll_receipts (expires_at);
+
+CREATE TABLE %1$I.jobs (
+    tenant_id TEXT NOT NULL,
+    job_id TEXT NOT NULL CHECK (job_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$'),
+    contract_id TEXT NOT NULL CHECK (contract_id ~ '^[a-z][a-z0-9._-]{0,63}$'),
+    contract_version TEXT NOT NULL CHECK (length(contract_version) BETWEEN 1 AND 32),
+    payload_sha256 BYTEA NOT NULL CHECK (octet_length(payload_sha256) = 32),
+    required_slots INTEGER NOT NULL CHECK (required_slots = 1),
+    priority INTEGER NOT NULL,
+    ready_at TIMESTAMPTZ NOT NULL,
+    max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND 16),
+    state TEXT NOT NULL CHECK (state IN ('ready', 'leased', 'succeeded', 'failed_terminal', 'dead_letter', 'cancelled')),
+    closed_at TIMESTAMPTZ,
+    PRIMARY KEY (tenant_id, job_id),
+    FOREIGN KEY (tenant_id) REFERENCES %1$I.tenants(tenant_id) ON DELETE RESTRICT,
+    CHECK ((state IN ('ready', 'leased')) = (closed_at IS NULL))
+);
+CREATE INDEX jobs_ready_lookup ON %1$I.jobs (tenant_id, priority DESC, ready_at, job_id)
+    WHERE state = 'ready';
+CREATE INDEX jobs_cleanup_lookup ON %1$I.jobs (closed_at) WHERE closed_at IS NOT NULL;
+
+CREATE TABLE %1$I.job_attempts (
+    tenant_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    session_id UUID NOT NULL,
+    runner_id TEXT NOT NULL,
+    lease_id UUID NOT NULL,
+    attempt_generation INTEGER NOT NULL CHECK (attempt_generation > 0),
+    leased_at TIMESTAMPTZ NOT NULL,
+    lease_expires_at TIMESTAMPTZ NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('leased', 'released', 'succeeded', 'failed_retryable', 'failed_terminal', 'expired')),
+    closed_at TIMESTAMPTZ,
+    terminal_result_code TEXT,
+    cpu_milliseconds BIGINT,
+    output_bytes BIGINT,
+    PRIMARY KEY (tenant_id, job_id, attempt_generation),
+    UNIQUE (lease_id),
+    FOREIGN KEY (tenant_id, job_id) REFERENCES %1$I.jobs(tenant_id, job_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, runner_id, session_id) REFERENCES %1$I.runner_sessions(tenant_id, runner_id, session_id) ON DELETE RESTRICT,
+    CHECK (lease_expires_at > leased_at),
+    CHECK ((state = 'leased') = (closed_at IS NULL)),
+    CHECK ((state IN ('succeeded', 'failed_retryable', 'failed_terminal')) = (terminal_result_code IS NOT NULL)),
+    CHECK ((terminal_result_code IS NULL) OR terminal_result_code ~ '^[A-Z][A-Z0-9_]{0,63}$'),
+    CHECK (cpu_milliseconds IS NULL OR cpu_milliseconds >= 0),
+    CHECK (output_bytes IS NULL OR output_bytes >= 0)
+);
+CREATE UNIQUE INDEX job_attempts_one_leased_per_job
+    ON %1$I.job_attempts (tenant_id, job_id) WHERE state = 'leased';
+CREATE INDEX job_attempts_live_lookup
+    ON %1$I.job_attempts (lease_expires_at, tenant_id, job_id) WHERE state = 'leased';
+CREATE INDEX job_attempts_cleanup_lookup
+    ON %1$I.job_attempts (closed_at) WHERE closed_at IS NOT NULL;
+$fleet_tables$, v_schema);
+
+    EXECUTE pg_catalog.format($fleet_guards$
+CREATE FUNCTION %1$I.cp_guard_job_attempt_generation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $guard$
+DECLARE
+    v_expected_generation INTEGER;
+BEGIN
+    SELECT COALESCE(MAX(a.attempt_generation), 0) + 1
+    INTO v_expected_generation
+    FROM %1$I.job_attempts a
+    WHERE a.tenant_id = NEW.tenant_id AND a.job_id = NEW.job_id;
+    IF NEW.attempt_generation <> v_expected_generation THEN
+        RAISE EXCEPTION 'attempt generation must be contiguous';
+    END IF;
+    RETURN NEW;
+END
+$guard$;
+
+CREATE TRIGGER job_attempts_generation_contiguous
+BEFORE INSERT ON %1$I.job_attempts
+FOR EACH ROW EXECUTE FUNCTION %1$I.cp_guard_job_attempt_generation();
+
+CREATE FUNCTION %1$I.cp_guard_process_generation_range()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $guard$
+BEGIN
+    IF NEW.first_session_generation <> OLD.first_session_generation
+       OR NEW.last_session_generation < OLD.last_session_generation THEN
+        RAISE EXCEPTION 'process generation range cannot decrease';
+    END IF;
+    RETURN NEW;
+END
+$guard$;
+
+CREATE TRIGGER runner_process_instances_generation_monotonic
+BEFORE UPDATE ON %1$I.runner_process_instances
+FOR EACH ROW EXECUTE FUNCTION %1$I.cp_guard_process_generation_range();
+$fleet_guards$, v_schema);
+
+    EXECUTE pg_catalog.format($fleet_poll$
+CREATE FUNCTION %1$I.cp_fleet_poll(
+    p_certificate_sha256 BYTEA,
+    p_request_sha256 BYTEA,
+    p_request JSONB,
+    p_poll_delay_ms INTEGER,
+    p_lease_duration_ms INTEGER,
+    p_receipt_retention_seconds BIGINT
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $body$
+DECLARE
+    v_tenant_id TEXT;
+    v_runner_id TEXT;
+    v_tenant_state TEXT;
+    v_runner_state TEXT;
+    v_certificate_state TEXT;
+    v_process_id UUID;
+    v_request_id UUID;
+    v_sequence BIGINT;
+    v_session_id UUID;
+    v_session_generation BIGINT;
+    v_last_sequence BIGINT;
+    v_requested_session_id UUID;
+    v_requested_session_generation BIGINT;
+    v_process_last_generation BIGINT;
+    v_process_closed_at TIMESTAMPTZ;
+    v_current_process_id UUID;
+    v_current_session_opened_at TIMESTAMPTZ;
+    v_process_exists BOOLEAN := false;
+    v_existing_digest BYTEA;
+    v_existing_result JSONB;
+    v_now TIMESTAMPTZ;
+    v_result JSONB;
+    v_candidate RECORD;
+    v_report RECORD;
+    v_attempt RECORD;
+    v_report_job_id TEXT;
+    v_report_lease_id UUID;
+    v_report_generation INTEGER;
+    v_expired RECORD;
+    v_lease_id UUID;
+    v_attempt_generation INTEGER;
+    v_leases JSONB := '[]'::JSONB;
+BEGIN
+    PERFORM pg_catalog.set_config('lock_timeout', '250ms', true);
+    PERFORM pg_catalog.set_config('statement_timeout', '2s', true);
+    IF pg_catalog.octet_length(p_certificate_sha256) <> 32
+       OR pg_catalog.octet_length(p_request_sha256) <> 32
+       OR p_poll_delay_ms NOT BETWEEN 5000 AND 60000
+       OR p_lease_duration_ms < p_poll_delay_ms * 3
+       OR p_receipt_retention_seconds < 600
+       OR pg_catalog.jsonb_typeof(p_request) <> 'object' THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
+    END IF;
+
+    -- The unlocked fingerprint lookup identifies the lock targets only. It is
+    -- never an authorization decision and request JSON cannot choose identity.
+    SELECT tenant_id, runner_id INTO v_tenant_id, v_runner_id
+    FROM %1$I.runner_certificates
+    WHERE certificate_sha256 = p_certificate_sha256;
+    IF NOT FOUND THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
+    END IF;
+
+    -- Fixed authorization lock prefix: tenant share, runner update,
+    -- certificate share. Re-read lifecycle state from every locked row.
+    SELECT state INTO v_tenant_state FROM %1$I.tenants
+    WHERE tenant_id = v_tenant_id FOR SHARE;
+    IF v_tenant_state IS DISTINCT FROM 'active' THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
+    END IF;
+    SELECT state INTO v_runner_state FROM %1$I.runners
+    WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id FOR UPDATE;
+    IF v_runner_state = 'suspended' THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'suspended_ack');
+    END IF;
+    IF v_runner_state IS DISTINCT FROM 'active' THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
+    END IF;
+    SELECT state INTO v_certificate_state FROM %1$I.runner_certificates
+    WHERE certificate_sha256 = p_certificate_sha256
+      AND tenant_id = v_tenant_id AND runner_id = v_runner_id FOR SHARE;
+    IF v_certificate_state IS DISTINCT FROM 'active' THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
+    END IF;
+
+    BEGIN
+        v_process_id := (p_request ->> 'process_instance_id')::UUID;
+        v_request_id := (p_request ->> 'request_id')::UUID;
+        v_sequence := (p_request ->> 'sequence')::BIGINT;
+        IF p_request -> 'session' IS NOT NULL AND p_request -> 'session' <> 'null'::JSONB THEN
+            v_requested_session_id := (p_request -> 'session' ->> 'session_id')::UUID;
+            v_requested_session_generation := (p_request -> 'session' ->> 'generation')::BIGINT;
+        END IF;
+    EXCEPTION WHEN invalid_text_representation THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
+    END;
+    IF v_process_id IS NULL OR v_request_id IS NULL OR v_sequence <= 0
+       OR pg_catalog.jsonb_typeof(p_request -> 'capacity') <> 'object'
+       OR pg_catalog.jsonb_typeof(p_request -> 'supported_contracts') <> 'array'
+       OR pg_catalog.jsonb_typeof(p_request -> 'renewals') <> 'array'
+       OR pg_catalog.jsonb_typeof(p_request -> 'releases') <> 'array'
+       OR pg_catalog.jsonb_typeof(p_request -> 'terminal_reports') <> 'array'
+       OR pg_catalog.jsonb_array_length(p_request -> 'supported_contracts') > 32
+       OR pg_catalog.jsonb_array_length(p_request -> 'renewals')
+          + pg_catalog.jsonb_array_length(p_request -> 'releases')
+          + pg_catalog.jsonb_array_length(p_request -> 'terminal_reports') > 64 THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
+    END IF;
+    IF p_request -> 'session' IS NOT NULL AND p_request -> 'session' <> 'null'::JSONB
+       AND (pg_catalog.jsonb_typeof(p_request -> 'session') <> 'object'
+            OR v_requested_session_id IS NULL OR v_requested_session_generation IS NULL
+            OR v_requested_session_generation <= 0) THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
+    END IF;
+
+    -- Later decision locks are deterministic: process, current session, then
+    -- receipt. One PostgreSQL clock value is captured only after these locks.
+    SELECT last_session_generation, closed_at
+    INTO v_process_last_generation, v_process_closed_at
+    FROM %1$I.runner_process_instances
+    WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id
+      AND process_instance_id = v_process_id FOR UPDATE;
+    v_process_exists := FOUND;
+    SELECT session_id, session_generation, last_sequence, process_instance_id, opened_at
+    INTO v_session_id, v_session_generation, v_last_sequence, v_current_process_id, v_current_session_opened_at
+    FROM %1$I.runner_sessions
+    WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id AND closed_at IS NULL
+    ORDER BY session_generation DESC FOR UPDATE;
+    SELECT request_sha256, result_core INTO v_existing_digest, v_existing_result
+    FROM %1$I.runner_poll_receipts
+    WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id
+      AND process_instance_id = v_process_id AND request_id = v_request_id FOR UPDATE;
+    v_now := pg_catalog.clock_timestamp();
+    IF v_process_exists AND v_process_closed_at IS NOT NULL THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'session_fenced');
+    END IF;
+    IF FOUND THEN
+        IF v_existing_digest <> p_request_sha256 THEN
+            RETURN pg_catalog.jsonb_build_object('status', 'request_conflict');
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM pg_catalog.jsonb_array_elements(v_existing_result -> 'leases') lease
+            LEFT JOIN %1$I.job_attempts attempt ON attempt.lease_id = (lease ->> 'lease_id')::UUID
+            WHERE attempt.lease_id IS NULL OR attempt.state <> 'leased' OR attempt.lease_expires_at <= v_now
+        ) THEN
+            RETURN v_existing_result || pg_catalog.jsonb_build_object(
+                'replay_status', 'receipt_obsolete', 'leases', '[]'::JSONB
+            );
+        END IF;
+        RETURN v_existing_result;
+    END IF;
+
+    IF v_process_exists THEN
+        IF v_session_id IS NULL OR v_current_process_id IS DISTINCT FROM v_process_id
+           OR v_requested_session_id IS DISTINCT FROM v_session_id
+           OR v_requested_session_generation IS DISTINCT FROM v_session_generation THEN
+            RETURN pg_catalog.jsonb_build_object('status', 'session_fenced');
+        END IF;
+        IF v_sequence <= v_last_sequence THEN
+            RETURN pg_catalog.jsonb_build_object('status', 'sequence_gap', 'expected_sequence', v_last_sequence + 1);
+        END IF;
+        UPDATE %1$I.runner_sessions SET last_sequence = v_sequence
+        WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id AND session_id = v_session_id;
+        UPDATE %1$I.runner_process_instances
+        SET last_session_generation = GREATEST(last_session_generation, v_session_generation)
+        WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id AND process_instance_id = v_process_id;
+    ELSE
+        IF v_requested_session_id IS NOT NULL OR v_sequence <> 1 THEN
+            RETURN pg_catalog.jsonb_build_object('status', 'sequence_gap', 'expected_sequence', 1);
+        END IF;
+        IF v_session_id IS NOT NULL THEN
+            IF v_now < v_current_session_opened_at + pg_catalog.make_interval(secs => 5) THEN
+                RETURN pg_catalog.jsonb_build_object('status', 'takeover_rate_limited');
+            END IF;
+            UPDATE %1$I.runner_sessions
+            SET closed_at = v_now, close_reason = 'process_takeover'
+            WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id AND session_id = v_session_id;
+            UPDATE %1$I.runner_process_instances
+            SET closed_at = v_now,
+                last_session_generation = GREATEST(last_session_generation, v_session_generation)
+            WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id
+              AND process_instance_id = v_current_process_id AND closed_at IS NULL;
+        END IF;
+        SELECT COALESCE(MAX(last_session_generation), 0) + 1
+        INTO v_session_generation
+        FROM %1$I.runner_process_instances
+        WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id;
+        v_session_id := (pg_catalog.substr(pg_catalog.md5(v_now::TEXT || p_certificate_sha256::TEXT || p_request_sha256::TEXT), 1, 8)
+            || '-' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || p_certificate_sha256::TEXT || p_request_sha256::TEXT), 9, 4)
+            || '-4' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || p_certificate_sha256::TEXT || p_request_sha256::TEXT), 14, 3)
+            || '-8' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || p_certificate_sha256::TEXT || p_request_sha256::TEXT), 18, 3)
+            || '-' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || p_certificate_sha256::TEXT || p_request_sha256::TEXT), 21, 12))::UUID;
+        INSERT INTO %1$I.runner_process_instances (tenant_id, runner_id, process_instance_id, first_seen_at, first_session_generation, last_session_generation, closed_at)
+        VALUES (v_tenant_id, v_runner_id, v_process_id, v_now, v_session_generation, v_session_generation, NULL);
+        INSERT INTO %1$I.runner_sessions (tenant_id, runner_id, process_instance_id, session_id, session_generation, last_sequence, opened_at, closed_at, close_reason)
+        VALUES (v_tenant_id, v_runner_id, v_process_id, v_session_id, v_session_generation, v_sequence, v_now, NULL, NULL);
+    END IF;
+
+    INSERT INTO %1$I.runner_capacity_current (
+        tenant_id, runner_id, session_id, session_generation, accepted_at, revision,
+        configured_workspace_ceiling, registered_workspaces, resident_workspaces,
+        runnable_workspaces, allocated_cpu_millicores, allocated_memory_bytes,
+        warm_pool_reserved_slots, profiles, operations
+    ) VALUES (
+        v_tenant_id, v_runner_id, v_session_id, v_session_generation, v_now,
+        (p_request -> 'capacity' ->> 'revision')::BIGINT,
+        (p_request -> 'capacity' ->> 'configured_workspace_ceiling')::INTEGER,
+        (p_request -> 'capacity' ->> 'registered_workspaces')::INTEGER,
+        (p_request -> 'capacity' ->> 'resident_workspaces')::INTEGER,
+        (p_request -> 'capacity' ->> 'runnable_workspaces')::INTEGER,
+        (p_request -> 'capacity' ->> 'allocated_cpu_millicores')::BIGINT,
+        (p_request -> 'capacity' ->> 'allocated_memory_bytes')::BIGINT,
+        (p_request -> 'capacity' ->> 'warm_pool_reserved_slots')::INTEGER,
+        p_request -> 'capacity' -> 'profiles', p_request -> 'capacity' -> 'operations'
+    ) ON CONFLICT (tenant_id, runner_id) DO UPDATE SET
+        session_id = EXCLUDED.session_id, session_generation = EXCLUDED.session_generation,
+        accepted_at = EXCLUDED.accepted_at, revision = EXCLUDED.revision,
+        configured_workspace_ceiling = EXCLUDED.configured_workspace_ceiling,
+        registered_workspaces = EXCLUDED.registered_workspaces,
+        resident_workspaces = EXCLUDED.resident_workspaces,
+        runnable_workspaces = EXCLUDED.runnable_workspaces,
+        allocated_cpu_millicores = EXCLUDED.allocated_cpu_millicores,
+        allocated_memory_bytes = EXCLUDED.allocated_memory_bytes,
+        warm_pool_reserved_slots = EXCLUDED.warm_pool_reserved_slots,
+        profiles = EXCLUDED.profiles, operations = EXCLUDED.operations;
+
+    -- Reports are locked in stable job/attempt order after the authorization,
+    -- process, session, and receipt locks. Any invalid report raises, so the
+    -- caller receives no partial state transition.
+    FOR v_report IN
+        SELECT value FROM pg_catalog.jsonb_array_elements(p_request -> 'terminal_reports') value
+        ORDER BY value ->> 'job_id', (value ->> 'attempt_generation')::INTEGER
+    LOOP
+        BEGIN
+            v_report_job_id := v_report.value ->> 'job_id';
+            v_report_lease_id := (v_report.value ->> 'lease_id')::UUID;
+            v_report_generation := (v_report.value ->> 'attempt_generation')::INTEGER;
+        EXCEPTION WHEN invalid_text_representation THEN
+            RAISE EXCEPTION 'invalid terminal report';
+        END;
+        IF v_report_job_id IS NULL OR v_report_lease_id IS NULL OR v_report_generation <= 0
+           OR v_report.value ->> 'outcome' NOT IN ('succeeded', 'failed_retryable', 'failed_terminal')
+           OR v_report.value ->> 'result_code' !~ '^[A-Z][A-Z0-9_]{0,63}$'
+           OR (v_report.value ->> 'cpu_milliseconds')::BIGINT < 0
+           OR (v_report.value ->> 'output_bytes')::BIGINT < 0 THEN
+            RAISE EXCEPTION 'invalid terminal report';
+        END IF;
+        SELECT a.tenant_id, a.job_id, a.attempt_generation, a.state, j.max_attempts
+        INTO v_attempt
+        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+        WHERE a.tenant_id = v_tenant_id AND a.job_id = v_report_job_id
+          AND a.runner_id = v_runner_id AND a.session_id = v_session_id
+          AND a.lease_id = v_report_lease_id AND a.attempt_generation = v_report_generation
+        FOR UPDATE OF a, j;
+        IF NOT FOUND OR v_attempt.state <> 'leased' THEN
+            RAISE EXCEPTION 'terminal report does not match a live attempt';
+        END IF;
+        UPDATE %1$I.job_attempts SET
+            state = v_report.value ->> 'outcome', closed_at = v_now,
+            terminal_result_code = v_report.value ->> 'result_code',
+            cpu_milliseconds = (v_report.value ->> 'cpu_milliseconds')::BIGINT,
+            output_bytes = (v_report.value ->> 'output_bytes')::BIGINT
+        WHERE tenant_id = v_tenant_id AND job_id = v_report_job_id
+          AND attempt_generation = v_report_generation;
+        UPDATE %1$I.jobs SET
+            state = CASE
+                WHEN v_report.value ->> 'outcome' = 'succeeded' THEN 'succeeded'
+                WHEN v_report.value ->> 'outcome' = 'failed_terminal' THEN 'failed_terminal'
+                WHEN v_report_generation >= v_attempt.max_attempts THEN 'dead_letter'
+                ELSE 'ready'
+            END,
+            closed_at = CASE
+                WHEN v_report.value ->> 'outcome' = 'failed_retryable' AND v_report_generation < v_attempt.max_attempts THEN NULL
+                ELSE v_now
+            END
+        WHERE tenant_id = v_tenant_id AND job_id = v_report_job_id;
+    END LOOP;
+
+    -- Recover at most 32 expired leases for this authenticated tenant. The
+    -- order is stable and locks each attempt/job pair before changing either.
+    FOR v_expired IN
+        SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
+        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+        WHERE a.tenant_id = v_tenant_id AND a.runner_id = v_runner_id
+          AND a.state = 'leased' AND a.lease_expires_at <= v_now
+        ORDER BY a.tenant_id, a.job_id, a.attempt_generation
+        FOR UPDATE OF a, j LIMIT 32
+    LOOP
+        UPDATE %1$I.job_attempts SET state = 'expired', closed_at = v_now
+        WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id
+          AND attempt_generation = v_expired.attempt_generation;
+        UPDATE %1$I.jobs SET
+            state = CASE WHEN v_expired.attempt_generation >= v_expired.max_attempts THEN 'dead_letter' ELSE 'ready' END,
+            closed_at = CASE WHEN v_expired.attempt_generation >= v_expired.max_attempts THEN v_now ELSE NULL END
+        WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id AND state = 'leased';
+    END LOOP;
+
+    -- Candidate jobs are the only rows locked with SKIP LOCKED. The stable
+    -- priority/ready/job order avoids lock-order drift between runners.
+    FOR v_candidate IN
+        SELECT j.tenant_id, j.job_id, j.contract_id, j.contract_version, j.payload_sha256
+        FROM %1$I.jobs j
+        WHERE j.tenant_id = v_tenant_id AND j.state = 'ready' AND j.ready_at <= v_now
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.jsonb_array_elements(p_request -> 'terminal_reports') report
+              WHERE report ->> 'job_id' = j.job_id
+          )
+          AND EXISTS (
+              SELECT 1 FROM pg_catalog.jsonb_array_elements(p_request -> 'supported_contracts') contract
+              WHERE contract ->> 'id' = j.contract_id AND contract ->> 'version' = j.contract_version
+          )
+        ORDER BY j.priority DESC, j.ready_at, j.job_id
+        FOR UPDATE SKIP LOCKED LIMIT 16
+    LOOP
+        SELECT COALESCE(pg_catalog.max(attempt_generation), 0) + 1
+        INTO v_attempt_generation FROM %1$I.job_attempts
+        WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
+        IF v_attempt_generation > 16 THEN
+            UPDATE %1$I.jobs SET state = 'dead_letter', closed_at = v_now
+            WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
+            CONTINUE;
+        END IF;
+        v_lease_id := (pg_catalog.substr(pg_catalog.md5(v_now::TEXT || v_candidate.job_id || p_request_sha256::TEXT), 1, 8)
+            || '-' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || v_candidate.job_id || p_request_sha256::TEXT), 9, 4)
+            || '-4' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || v_candidate.job_id || p_request_sha256::TEXT), 14, 3)
+            || '-8' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || v_candidate.job_id || p_request_sha256::TEXT), 18, 3)
+            || '-' || pg_catalog.substr(pg_catalog.md5(v_now::TEXT || v_candidate.job_id || p_request_sha256::TEXT), 21, 12))::UUID;
+        INSERT INTO %1$I.job_attempts (
+            tenant_id, job_id, session_id, runner_id, lease_id, attempt_generation,
+            leased_at, lease_expires_at, state, closed_at, terminal_result_code,
+            cpu_milliseconds, output_bytes
+        ) VALUES (
+            v_candidate.tenant_id, v_candidate.job_id, v_session_id, v_runner_id,
+            v_lease_id, v_attempt_generation, v_now,
+            v_now + pg_catalog.make_interval(secs => p_lease_duration_ms / 1000),
+            'leased', NULL, NULL, NULL, NULL
+        );
+        UPDATE %1$I.jobs SET state = 'leased' WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
+        v_leases := v_leases || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
+            'job_id', v_candidate.job_id, 'lease_id', v_lease_id,
+            'attempt_generation', v_attempt_generation,
+            'lease_expires_at_unix_ms', pg_catalog.floor(pg_catalog.date_part('epoch', v_now + pg_catalog.make_interval(secs => p_lease_duration_ms / 1000)) * 1000)::BIGINT,
+            'contract', pg_catalog.jsonb_build_object('id', v_candidate.contract_id, 'version', v_candidate.contract_version),
+            'payload_digest', pg_catalog.encode(v_candidate.payload_sha256, 'hex')
+        ));
+    END LOOP;
+
+    v_result := pg_catalog.jsonb_build_object(
+        'status', 'accepted', 'session_id', v_session_id, 'session_generation', v_session_generation,
+        'accepted_sequence', v_sequence, 'server_time_unix_ms',
+        pg_catalog.floor(pg_catalog.date_part('epoch', v_now) * 1000)::BIGINT,
+        'poll_after_ms', p_poll_delay_ms, 'replay_status', 'fresh', 'leases', v_leases
+    );
+    INSERT INTO %1$I.runner_poll_receipts (
+        tenant_id, runner_id, process_instance_id, request_id, sequence,
+        request_sha256, result_core, accepted_at, expires_at
+    ) VALUES (
+        v_tenant_id, v_runner_id, v_process_id, v_request_id, v_sequence,
+        p_request_sha256, v_result, v_now, v_now + pg_catalog.make_interval(secs => p_receipt_retention_seconds)
+    );
+    RETURN v_result;
+END
+$body$
+$fleet_poll$, v_schema);
+
+    EXECUTE pg_catalog.format($fleet_maintain$
+CREATE FUNCTION %1$I.cp_fleet_maintain(
+    p_receipt_row_limit INTEGER,
+    p_other_row_limit INTEGER,
+    p_attempt_retention_seconds BIGINT,
+    p_stale_capacity_threshold_seconds INTEGER
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $body$
+DECLARE
+    v_now TIMESTAMPTZ;
+    v_session_retention_seconds BIGINT;
+    v_receipts_deleted BIGINT := 0;
+    v_attempts_deleted BIGINT := 0;
+    v_jobs_deleted BIGINT := 0;
+    v_sessions_deleted BIGINT := 0;
+BEGIN
+    PERFORM pg_catalog.set_config('lock_timeout', '250ms', true);
+    PERFORM pg_catalog.set_config('statement_timeout', '2s', true);
+    IF p_receipt_row_limit NOT BETWEEN 1 AND 10000
+       OR p_other_row_limit NOT BETWEEN 1 AND 10000
+       OR p_attempt_retention_seconds < 600
+       OR p_stale_capacity_threshold_seconds < 1 THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
+    END IF;
+    v_session_retention_seconds := p_attempt_retention_seconds + 86400;
+    IF v_session_retention_seconds < p_attempt_retention_seconds THEN
+        RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
+    END IF;
+    v_now := pg_catalog.clock_timestamp();
+    WITH victims AS (
+        SELECT ctid FROM %1$I.runner_poll_receipts
+        WHERE expires_at <= v_now ORDER BY expires_at LIMIT p_receipt_row_limit
+    ), deleted AS (
+        DELETE FROM %1$I.runner_poll_receipts r USING victims v WHERE r.ctid = v.ctid RETURNING 1
+    ) SELECT count(*) INTO v_receipts_deleted FROM deleted;
+    WITH victims AS (
+        SELECT ctid FROM %1$I.job_attempts
+        WHERE closed_at IS NOT NULL AND closed_at <= v_now - pg_catalog.make_interval(secs => p_attempt_retention_seconds)
+        ORDER BY closed_at LIMIT p_other_row_limit
+    ), deleted AS (
+        DELETE FROM %1$I.job_attempts a USING victims v WHERE a.ctid = v.ctid RETURNING 1
+    ) SELECT count(*) INTO v_attempts_deleted FROM deleted;
+    WITH victims AS (
+        SELECT ctid FROM %1$I.jobs j
+        WHERE closed_at IS NOT NULL AND closed_at <= v_now - pg_catalog.make_interval(secs => p_attempt_retention_seconds)
+          AND NOT EXISTS (SELECT 1 FROM %1$I.job_attempts a WHERE a.tenant_id = j.tenant_id AND a.job_id = j.job_id)
+        ORDER BY closed_at LIMIT p_other_row_limit
+    ), deleted AS (
+        DELETE FROM %1$I.jobs j USING victims v WHERE j.ctid = v.ctid RETURNING 1
+    ) SELECT count(*) INTO v_jobs_deleted FROM deleted;
+    WITH victims AS (
+        SELECT ctid FROM %1$I.runner_sessions
+        WHERE closed_at IS NOT NULL AND closed_at <= v_now - pg_catalog.make_interval(secs => v_session_retention_seconds)
+          AND NOT EXISTS (SELECT 1 FROM %1$I.job_attempts a WHERE a.tenant_id = runner_sessions.tenant_id AND a.runner_id = runner_sessions.runner_id AND a.session_id = runner_sessions.session_id)
+        ORDER BY closed_at LIMIT p_other_row_limit
+    ), deleted AS (
+        DELETE FROM %1$I.runner_sessions s USING victims v WHERE s.ctid = v.ctid RETURNING 1
+    ) SELECT count(*) INTO v_sessions_deleted FROM deleted;
+    RETURN pg_catalog.jsonb_build_object(
+        'receipts_deleted', v_receipts_deleted, 'attempts_deleted', v_attempts_deleted,
+        'jobs_deleted', v_jobs_deleted, 'sessions_deleted', v_sessions_deleted,
+        'active_sessions', (SELECT count(*) FROM %1$I.runner_sessions WHERE closed_at IS NULL),
+        'stale_capacity_rows', (SELECT count(*) FROM %1$I.runner_capacity_current WHERE accepted_at <= v_now - pg_catalog.make_interval(secs => p_stale_capacity_threshold_seconds)),
+        'current_leases', (SELECT count(*) FROM %1$I.job_attempts WHERE state = 'leased' AND lease_expires_at > v_now),
+        'dead_letter_jobs', (SELECT count(*) FROM %1$I.jobs WHERE state = 'dead_letter')
+    );
+END
+$body$
+$fleet_maintain$, v_schema);
+
+    EXECUTE pg_catalog.format(
+        'ALTER FUNCTION %1$I.cp_fleet_poll(BYTEA, BYTEA, JSONB, INTEGER, INTEGER, BIGINT) OWNER TO cp_control_plane_owner;
+         ALTER FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) OWNER TO cp_control_plane_owner;
+         ALTER FUNCTION %1$I.cp_guard_job_attempt_generation() OWNER TO cp_control_plane_owner;
+         ALTER FUNCTION %1$I.cp_guard_process_generation_range() OWNER TO cp_control_plane_owner',
+        v_schema
+    );
+    FOR v_relation IN
+        SELECT relation_row.relname, relation_row.relkind
+        FROM pg_catalog.pg_class relation_row
+        WHERE relation_row.relnamespace = v_schema_oid
+          AND relation_row.relname IN ('runner_process_instances', 'runner_sessions', 'runner_capacity_current', 'runner_poll_receipts', 'jobs', 'job_attempts')
+          AND relation_row.relkind IN ('r', 'S')
+    LOOP
+        EXECUTE pg_catalog.format('ALTER %s %I.%I OWNER TO cp_control_plane_owner',
+            CASE WHEN v_relation.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, v_schema, v_relation.relname);
+    END LOOP;
+    EXECUTE 'SET LOCAL ROLE cp_control_plane_owner';
+    EXECUTE pg_catalog.format(
+        'REVOKE ALL ON TABLE %1$I.runner_process_instances, %1$I.runner_sessions,
+         %1$I.runner_capacity_current, %1$I.runner_poll_receipts, %1$I.jobs, %1$I.job_attempts FROM PUBLIC',
+        v_schema
+    );
+    EXECUTE pg_catalog.format(
+        'REVOKE ALL ON TABLE %1$I.runner_process_instances, %1$I.runner_sessions,
+         %1$I.runner_capacity_current, %1$I.runner_poll_receipts, %1$I.jobs, %1$I.job_attempts FROM cp_server_runtime',
+        v_schema
+    );
+    EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_fleet_poll(BYTEA, BYTEA, JSONB, INTEGER, INTEGER, BIGINT) FROM PUBLIC', v_schema);
+    EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) FROM PUBLIC', v_schema);
+    EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_job_attempt_generation() FROM PUBLIC, cp_server_runtime', v_schema);
+    EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_process_generation_range() FROM PUBLIC, cp_server_runtime', v_schema);
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %1$I.cp_fleet_poll(BYTEA, BYTEA, JSONB, INTEGER, INTEGER, BIGINT) TO cp_server_runtime', v_schema);
+    EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) TO cp_server_runtime', v_schema);
+    EXECUTE 'RESET ROLE';
+    EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA %I FROM cp_control_plane_owner', v_schema);
+END
+$fleet_setup$;

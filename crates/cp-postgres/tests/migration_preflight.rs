@@ -9,12 +9,13 @@ use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 
 static NEXT_VALUE: AtomicU64 = AtomicU64::new(0);
 const MIGRATION_0001: &str = include_str!("../migrations/0001_spent_attestation_nonces.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_runner_authorization.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_runtime_role_and_runner_updates.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_fleet_registry_lease_control.sql");
 
 fn clean_cluster_url() -> String {
     env::var("TEST_ROLE_PREFLIGHT_DATABASE_URL").expect(
@@ -34,6 +35,13 @@ fn unique_name(prefix: &str) -> String {
 async fn raw(pool: &PgPool, sql: String) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn raw_connection(connection: &mut PgConnection, sql: String) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(connection)
         .await?;
     Ok(())
 }
@@ -60,6 +68,33 @@ async fn migration_0003_error(pool: &PgPool, schema: &str) -> String {
     .await
     .expect_err("unsafe preflight state must reject 0003")
     .to_string()
+}
+
+async fn create_schema_through_0003(pool: &PgPool, schema: &str) {
+    create_schema_with_0001_and_0002(pool, schema).await;
+    raw(
+        pool,
+        format!("SET search_path TO \"{schema}\";\n{MIGRATION_0003}"),
+    )
+    .await
+    .expect("create target schema through 0003");
+}
+
+async fn apply_0004(pool: &PgPool, schema: &str) {
+    raw(
+        pool,
+        format!("SET search_path TO \"{schema}\";\n{MIGRATION_0004}"),
+    )
+    .await
+    .expect("apply fleet migration");
+}
+
+async fn apply_0004_result(pool: &PgPool, schema: &str) -> Result<(), sqlx::Error> {
+    raw(
+        pool,
+        format!("SET search_path TO \"{schema}\";\n{MIGRATION_0004}"),
+    )
+    .await
 }
 
 async fn create_capability_roles(pool: &PgPool) {
@@ -94,6 +129,174 @@ fn assert_rejected(error: String, expected: &str) {
     assert!(
         error.contains(expected),
         "expected safe migration rejection {expected:?}, got {error:?}"
+    );
+}
+
+async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
+    let fleet_relations: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(c.relname, ',' ORDER BY c.relname), '') \
+         FROM pg_catalog.pg_class c \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND c.relkind IN ('r', 'S') \
+           AND c.relname IN ('runner_process_instances', 'runner_sessions', \
+                            'runner_capacity_current', 'runner_poll_receipts', 'jobs', 'job_attempts')",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("enumerate fleet tables and sequences");
+    assert_eq!(
+        fleet_relations,
+        "job_attempts,jobs,runner_capacity_current,runner_poll_receipts,runner_process_instances,runner_sessions"
+    );
+
+    let unexpected_fleet_relations: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_class c \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND c.relkind IN ('r', 'S') \
+           AND c.relname IN ('runner_process_instances', 'runner_sessions', \
+                            'runner_capacity_current', 'runner_poll_receipts', 'jobs', 'job_attempts') \
+           AND (c.relowner <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
+                OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a \
+                           WHERE a.grantee = 0) \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'SELECT') \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'INSERT') \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'UPDATE') \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'DELETE') \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'TRUNCATE') \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'REFERENCES') \
+                OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'TRIGGER'))",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect fleet relation ownership and ACLs");
+    assert_eq!(unexpected_fleet_relations, 0);
+
+    let fleet_functions: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')', ',' ORDER BY p.proname, p.oid), '') \
+         FROM pg_catalog.pg_proc p \
+         WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
+           AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
+                             'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range')",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("enumerate fleet functions");
+    assert_eq!(
+        fleet_functions,
+        "cp_fleet_maintain(integer, integer, bigint, integer),cp_fleet_poll(bytea, bytea, jsonb, integer, integer, bigint),cp_guard_job_attempt_generation(),cp_guard_process_generation_range()"
+    );
+
+    for (signature, runtime_execute) in [
+        (
+            "cp_fleet_poll(bytea,bytea,jsonb,integer,integer,bigint)",
+            true,
+        ),
+        ("cp_fleet_maintain(integer,integer,bigint,integer)", true),
+        ("cp_guard_job_attempt_generation()", false),
+        ("cp_guard_process_generation_range()", false),
+    ] {
+        let safe: bool = sqlx::query_scalar(
+            "SELECT p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
+             AND p.prosecdef \
+             AND pg_catalog.pg_get_functiondef(p.oid) LIKE '%SET search_path TO ''pg_catalog''%' \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a WHERE a.grantee = 0) \
+             AND pg_catalog.has_function_privilege('cp_server_runtime', p.oid, 'EXECUTE') = $3 \
+             FROM pg_catalog.pg_proc p \
+             WHERE p.oid = pg_catalog.to_regprocedure(pg_catalog.format('%I.%s', $1, $2))",
+        )
+        .bind(schema)
+        .bind(signature)
+        .bind(runtime_execute)
+        .fetch_one(pool)
+        .await
+        .expect("inspect fleet function ownership and ACL");
+        assert!(
+            safe,
+            "fleet function {signature} has exactly its intended ACL"
+        );
+    }
+
+    let capability_drift: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT \
+         FROM pg_catalog.pg_auth_members m \
+         JOIN pg_catalog.pg_roles r ON r.oid = m.member \
+         WHERE r.rolname IN ('cp_server_runtime', 'cp_control_plane_owner')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect incoming capability memberships");
+    assert_eq!(capability_drift, 0);
+
+    let default_acl_drift: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_default_acl d \
+         CROSS JOIN LATERAL pg_catalog.aclexplode(d.defaclacl) a \
+         WHERE d.defaclnamespace IN (0, pg_catalog.to_regnamespace($1)) \
+           AND d.defaclobjtype IN ('r', 'f') \
+           AND (d.defaclrole IN (SELECT oid FROM pg_catalog.pg_roles WHERE rolname IN ('cp_server_runtime', 'cp_control_plane_owner')) \
+                OR a.grantee IN (SELECT oid FROM pg_catalog.pg_roles WHERE rolname IN ('cp_server_runtime', 'cp_control_plane_owner')))",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect capability default ACL drift");
+    assert_eq!(default_acl_drift, 0);
+
+    let schema_safe: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_schema_privilege('cp_server_runtime', n.oid, 'USAGE') \
+             AND NOT pg_catalog.has_schema_privilege('cp_server_runtime', n.oid, 'CREATE') \
+             AND NOT pg_catalog.has_schema_privilege('cp_control_plane_owner', n.oid, 'CREATE') \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(n.nspacl) a WHERE a.grantee = 0 AND a.privilege_type = 'CREATE') \
+         FROM pg_catalog.pg_namespace n WHERE n.oid = pg_catalog.to_regnamespace($1)",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect fleet schema ACL");
+    assert!(schema_safe);
+}
+
+async fn seed_representative_0003_data(pool: &PgPool, schema: &str) {
+    raw(
+        pool,
+        format!(
+            "SET search_path TO \"{schema}\"; \
+             INSERT INTO tenants (tenant_id, state, created_at, disabled_at) VALUES ('tenant-upgrade', 'active', 1, NULL); \
+             INSERT INTO runners (runner_id, tenant_id, state, created_at, updated_at, revoked_at) \
+             VALUES ('runner-upgrade', 'tenant-upgrade', 'active', 1, 1, NULL); \
+             INSERT INTO runner_certificates (certificate_sha256, runner_id, tenant_id, state, created_at, revoked_at) \
+             VALUES (pg_catalog.decode(pg_catalog.repeat('aa', 32), 'hex'), 'runner-upgrade', 'tenant-upgrade', 'active', 1, NULL); \
+             INSERT INTO spent_attestation_nonces (nonce_sha256, expires_at, claimed_at) \
+             VALUES (pg_catalog.decode(pg_catalog.repeat('bb', 32), 'hex'), 20, 10)"
+        ),
+    )
+    .await
+    .expect("seed representative 0003 authorization data");
+}
+
+async fn assert_no_fleet_objects(pool: &PgPool, schema: &str) {
+    let fleet_objects: i64 = sqlx::query_scalar(
+        "SELECT ( \
+             SELECT count(*) FROM pg_catalog.pg_class c \
+             WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+               AND c.relname IN ('runner_process_instances', 'runner_sessions', \
+                                 'runner_capacity_current', 'runner_poll_receipts', 'jobs', 'job_attempts') \
+           ) + ( \
+             SELECT count(*) FROM pg_catalog.pg_proc p \
+             WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
+               AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
+                                 'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range') \
+           )",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect rollback object boundary");
+    assert_eq!(
+        fleet_objects, 0,
+        "failed migration left fleet objects behind"
     );
 }
 
@@ -445,5 +648,405 @@ async fn clean_cluster_checks_the_exact_recorder_overload_for_unsafe_acl() {
     )
     .await
     .expect("remove overload fixture");
+    drop_capability_roles(&pool).await;
+}
+
+/// Migration 0004 must extend the established capability roles in place and
+/// expose only its two fixed security-definer entry points to the runtime.
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn clean_cluster_fleet_migration_keeps_the_exact_capability_footprint() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean fleet preflight cluster");
+    let schema = unique_name("cp_fleet_preflight");
+
+    create_capability_roles(&pool).await;
+    create_schema_through_0003(&pool, &schema).await;
+    apply_0004(&pool, &schema).await;
+
+    let role_count: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_roles \
+         WHERE rolname IN ('cp_server_runtime', 'cp_control_plane_owner')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect capability roles");
+    assert_eq!(
+        role_count, 2,
+        "0004 reuses rather than creates capability roles"
+    );
+
+    let runner_constraint: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_constraintdef(c.oid) \
+         FROM pg_catalog.pg_constraint c \
+         JOIN pg_catalog.pg_class r ON r.oid = c.conrelid \
+         WHERE r.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND r.relname = 'runners' AND c.conname = 'runners_state_check'",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("runner state constraint");
+    assert!(runner_constraint.contains("draining"));
+    assert!(runner_constraint.contains("suspended"));
+    assert!(runner_constraint.contains("revoked"));
+
+    for signature in [
+        "cp_fleet_poll(bytea,bytea,jsonb,integer,integer,bigint)",
+        "cp_fleet_maintain(integer,integer,bigint,integer)",
+    ] {
+        let function_oid: i32 = sqlx::query_scalar(
+            "SELECT p.oid::INTEGER FROM pg_catalog.pg_proc p \
+             WHERE p.oid = pg_catalog.to_regprocedure( \
+                 pg_catalog.format('%I.%s', $1, $2) \
+             )",
+        )
+        .bind(&schema)
+        .bind(signature)
+        .fetch_one(&pool)
+        .await
+        .expect("resolve exact fleet function signature");
+        let safe: bool = sqlx::query_scalar(
+            "SELECT p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
+             AND pg_catalog.has_function_privilege('cp_server_runtime', p.oid, 'EXECUTE') \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM pg_catalog.aclexplode( \
+                     COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner)) \
+                 ) privilege WHERE privilege.grantee = 0 AND privilege.privilege_type = 'EXECUTE' \
+             ) AND p.prosecdef \
+             AND pg_catalog.pg_get_functiondef(p.oid) LIKE '%SET search_path TO ''pg_catalog''%' \
+             FROM pg_catalog.pg_proc p WHERE p.oid = $1",
+        )
+        .bind(function_oid)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect exact fleet function ACL");
+        assert!(safe, "fleet signature {signature} has its fixed safe ACL");
+    }
+
+    let runtime_direct_fleet_access: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT \
+         FROM pg_catalog.pg_class c \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND c.relname IN ('runner_process_instances', 'runner_sessions', \
+                            'runner_capacity_current', 'runner_poll_receipts', 'jobs', 'job_attempts') \
+           AND (EXISTS ( \
+                    SELECT 1 FROM pg_catalog.aclexplode( \
+                        COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner)) \
+                    ) privilege WHERE privilege.grantee = 0 \
+                ) OR pg_catalog.has_table_privilege('cp_server_runtime', c.oid, 'SELECT,INSERT,UPDATE,DELETE'))",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect direct fleet relation privileges");
+    assert_eq!(runtime_direct_fleet_access, 0);
+
+    let owner_schema_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', n.oid, 'CREATE') \
+         FROM pg_catalog.pg_namespace n WHERE n.oid = pg_catalog.to_regnamespace($1)",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect temporary owner schema privilege");
+    assert!(
+        !owner_schema_create,
+        "0004 revokes temporary owner CREATE before commit"
+    );
+    assert_exact_fleet_acl_inventory(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_rehearses_upgrade_from_0003_without_losing_authorization_data() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean upgrade-rehearsal cluster");
+    let schema = unique_name("cp_fleet_upgrade");
+
+    create_capability_roles(&pool).await;
+    create_schema_through_0003(&pool, &schema).await;
+    seed_representative_0003_data(&pool, &schema).await;
+    apply_0004(&pool, &schema).await;
+
+    let surviving_rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM tenants WHERE tenant_id = 'tenant-upgrade') \
+              + (SELECT count(*) FROM runners WHERE runner_id = 'runner-upgrade' AND tenant_id = 'tenant-upgrade') \
+              + (SELECT count(*) FROM runner_certificates WHERE tenant_id = 'tenant-upgrade') \
+              + (SELECT count(*) FROM spent_attestation_nonces WHERE nonce_sha256 = pg_catalog.decode(pg_catalog.repeat('bb', 32), 'hex'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect pre-fleet authorization rows");
+    assert_eq!(
+        surviving_rows, 4,
+        "0004 must preserve representative 0003 data"
+    );
+
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime; \
+             SELECT cp_fleet_maintain(1, 1, 600, 1); RESET ROLE"
+        ),
+    )
+    .await
+    .expect("runtime role executes the new maintenance signature after upgrade");
+    assert_exact_fleet_acl_inventory(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_drift() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean collision-preflight cluster");
+    let wrong_kind_schema = unique_name("cp_fleet_wrong_kind");
+    let membership_schema = unique_name("cp_fleet_membership");
+    let object_schema = unique_name("cp_fleet_object");
+    let default_acl_schema = unique_name("cp_fleet_default_acl");
+    let parent = unique_name("cp_fleet_parent");
+    let probe = unique_name("cp_fleet_probe");
+
+    create_capability_roles(&pool).await;
+
+    create_schema_through_0003(&pool, &wrong_kind_schema).await;
+    raw(&pool, "ALTER ROLE cp_server_runtime LOGIN".to_owned())
+        .await
+        .expect("make runtime role unsafe");
+    assert_rejected(
+        apply_0004_result(&pool, &wrong_kind_schema)
+            .await
+            .expect_err("wrong-kind runtime role must reject 0004")
+            .to_string(),
+        "fleet migration requires safe capability roles",
+    );
+    assert_no_fleet_objects(&pool, &wrong_kind_schema).await;
+    raw(&pool, "ALTER ROLE cp_server_runtime NOLOGIN".to_owned())
+        .await
+        .expect("restore runtime role kind");
+
+    create_schema_through_0003(&pool, &membership_schema).await;
+    raw(
+        &pool,
+        format!("CREATE ROLE \"{parent}\" NOLOGIN; GRANT \"{parent}\" TO cp_server_runtime"),
+    )
+    .await
+    .expect("create unsafe runtime membership after 0003");
+    assert_rejected(
+        apply_0004_result(&pool, &membership_schema)
+            .await
+            .expect_err("incoming capability membership must reject 0004")
+            .to_string(),
+        "fleet migration requires capability roles without incoming memberships",
+    );
+    assert_no_fleet_objects(&pool, &membership_schema).await;
+    raw(
+        &pool,
+        format!("REVOKE \"{parent}\" FROM cp_server_runtime; DROP ROLE \"{parent}\""),
+    )
+    .await
+    .expect("remove unsafe runtime membership");
+
+    create_schema_through_0003(&pool, &object_schema).await;
+    raw(
+        &pool,
+        format!("CREATE TABLE \"{object_schema}\".jobs (collision INTEGER)"),
+    )
+    .await
+    .expect("create fleet object collision");
+    assert_rejected(
+        apply_0004_result(&pool, &object_schema)
+            .await
+            .expect_err("pre-existing fleet object must reject 0004")
+            .to_string(),
+        "fleet migration target already contains fleet objects",
+    );
+    let collision_functions: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_proc p \
+         WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
+           AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
+                             'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range')",
+    )
+    .bind(&object_schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect fleet object-collision rollback");
+    assert_eq!(
+        collision_functions, 0,
+        "collision must not create fleet functions"
+    );
+
+    raw(&pool, format!("CREATE ROLE \"{probe}\" NOLOGIN"))
+        .await
+        .expect("create default ACL probe");
+    create_schema_through_0003(&pool, &default_acl_schema).await;
+    raw(
+        &pool,
+        format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA \"{default_acl_schema}\" \
+             GRANT SELECT ON TABLES TO \"{probe}\""
+        ),
+    )
+    .await
+    .expect("create unsafe table default ACL");
+    assert_rejected(
+        apply_0004_result(&pool, &default_acl_schema)
+            .await
+            .expect_err("unsafe incoming default ACL must reject 0004")
+            .to_string(),
+        "fleet migration would inherit unsafe default privileges",
+    );
+    assert_no_fleet_objects(&pool, &default_acl_schema).await;
+    raw(
+        &pool,
+        format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA \"{default_acl_schema}\" \
+             REVOKE SELECT ON TABLES FROM \"{probe}\"; \
+             ALTER DEFAULT PRIVILEGES IN SCHEMA \"{default_acl_schema}\" \
+             GRANT EXECUTE ON FUNCTIONS TO \"{probe}\""
+        ),
+    )
+    .await
+    .expect("replace unsafe table default ACL with function default ACL");
+    assert_rejected(
+        apply_0004_result(&pool, &default_acl_schema)
+            .await
+            .expect_err("unsafe function default ACL must reject 0004")
+            .to_string(),
+        "fleet migration would inherit unsafe default privileges",
+    );
+    assert_no_fleet_objects(&pool, &default_acl_schema).await;
+    raw(
+        &pool,
+        format!(
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA \"{default_acl_schema}\" \
+             REVOKE EXECUTE ON FUNCTIONS FROM \"{probe}\"; DROP ROLE \"{probe}\""
+        ),
+    )
+    .await
+    .expect("remove function default ACL probe");
+
+    for schema in [
+        &wrong_kind_schema,
+        &membership_schema,
+        &object_schema,
+        &default_acl_schema,
+    ] {
+        let owner_schema_create: bool = sqlx::query_scalar(
+            "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', n.oid, 'CREATE') \
+             FROM pg_catalog.pg_namespace n WHERE n.oid = pg_catalog.to_regnamespace($1)",
+        )
+        .bind(schema)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect failed migration schema privilege");
+        assert!(
+            !owner_schema_create,
+            "failed 0004 must not broaden owner CREATE"
+        );
+        drop_schema(&pool, schema).await;
+    }
+    drop_capability_roles(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_concurrent_application_leaves_one_usable_exact_schema() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean concurrent-migration cluster");
+    let schema = unique_name("cp_fleet_concurrent");
+
+    create_capability_roles(&pool).await;
+    create_schema_through_0003(&pool, &schema).await;
+    let (first, second) = tokio::join!(
+        apply_0004_result(&pool, &schema),
+        apply_0004_result(&pool, &schema)
+    );
+    assert!(
+        first.is_ok() || second.is_ok(),
+        "at least one concurrent 0004 application must establish the schema: {first:?} / {second:?}"
+    );
+    assert_exact_fleet_acl_inventory(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_late_transaction_failure_rolls_back_all_0004_changes_then_retries() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean rollback-boundary cluster");
+    let schema = unique_name("cp_fleet_rollback");
+
+    create_capability_roles(&pool).await;
+    create_schema_through_0003(&pool, &schema).await;
+    seed_representative_0003_data(&pool, &schema).await;
+
+    let mut connection = PgConnection::connect(&clean_cluster_url())
+        .await
+        .expect("open dedicated rollback connection");
+    let error = raw_connection(
+        &mut connection,
+        format!(
+            "BEGIN; SET LOCAL search_path TO \"{schema}\"; {MIGRATION_0004}; \
+             SELECT pg_catalog.this_function_does_not_exist(); COMMIT"
+        ),
+    )
+    .await
+    .expect_err("forced late migration failure must abort the transaction")
+    .to_string();
+    assert!(error.contains("this_function_does_not_exist"));
+    raw_connection(&mut connection, "ROLLBACK".to_owned())
+        .await
+        .expect("clear deliberately aborted migration transaction");
+
+    assert_no_fleet_objects(&pool, &schema).await;
+    let old_runner_constraint: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_constraintdef(c.oid) FROM pg_catalog.pg_constraint c \
+         JOIN pg_catalog.pg_class r ON r.oid = c.conrelid \
+         WHERE r.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND r.relname = 'runners' AND c.conname = 'runners_state_check'",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect rolled-back runner constraint");
+    assert!(!old_runner_constraint.contains("draining"));
+    let rollback_owner_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', n.oid, 'CREATE') \
+         FROM pg_catalog.pg_namespace n WHERE n.oid = pg_catalog.to_regnamespace($1)",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect rolled-back temporary owner schema privilege");
+    assert!(
+        !rollback_owner_create,
+        "late failure must roll back the temporary owner CREATE grant"
+    );
+    let preserved_0003_data: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM runners WHERE runner_id = 'runner-upgrade' AND tenant_id = 'tenant-upgrade'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect preserved 0003 data after rollback");
+    assert_eq!(preserved_0003_data, 1);
+
+    apply_0004(&pool, &schema).await;
+    assert_exact_fleet_acl_inventory(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
     drop_capability_roles(&pool).await;
 }

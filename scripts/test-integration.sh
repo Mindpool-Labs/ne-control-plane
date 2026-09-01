@@ -259,6 +259,10 @@ phase 'run clean-cluster capability-role migration preflight'
 TEST_ROLE_PREFLIGHT_DATABASE_URL=$(tr -d '\r\n' < "$admin_database_url_file") \
   cargo test -p cp-postgres --test migration_preflight -- --ignored --test-threads=1
 
+phase 'run fleet schema and least-privilege tests'
+TEST_DATABASE_URL=$(tr -d '\r\n' < "$admin_database_url_file") \
+  cargo test -p cp-postgres --test fleet_schema -- --ignored --test-threads=1
+
 docker build --tag "$image_tag" "$repo_dir" >/dev/null
 
 phase 'run live key-release test'
