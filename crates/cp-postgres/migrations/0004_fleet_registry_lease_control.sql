@@ -252,9 +252,13 @@ BEGIN
         RETURN OLD;
     END IF;
     IF OLD.closed_at IS NOT NULL
-       AND (NEW.closed_at IS NULL
-            OR NEW.first_session_generation <> OLD.first_session_generation
-            OR NEW.last_session_generation <> OLD.last_session_generation) THEN
+       AND (NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+            OR NEW.runner_id IS DISTINCT FROM OLD.runner_id
+            OR NEW.process_instance_id IS DISTINCT FROM OLD.process_instance_id
+            OR NEW.first_seen_at IS DISTINCT FROM OLD.first_seen_at
+            OR NEW.first_session_generation IS DISTINCT FROM OLD.first_session_generation
+            OR NEW.last_session_generation IS DISTINCT FROM OLD.last_session_generation
+            OR NEW.closed_at IS DISTINCT FROM OLD.closed_at) THEN
         RAISE EXCEPTION 'closed process tombstone cannot be reopened or rewritten';
     END IF;
     IF NEW.first_session_generation <> OLD.first_session_generation
@@ -295,7 +299,7 @@ END
 $guard$;
 
 CREATE TRIGGER runner_sessions_generation_in_process_range
-BEFORE INSERT OR UPDATE OF process_instance_id, session_generation ON %1$I.runner_sessions
+BEFORE INSERT OR UPDATE ON %1$I.runner_sessions
 FOR EACH ROW EXECUTE FUNCTION %1$I.cp_guard_runner_session_generation();
 $fleet_guards$, v_schema);
 

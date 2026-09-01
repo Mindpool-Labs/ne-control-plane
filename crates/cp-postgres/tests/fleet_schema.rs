@@ -453,6 +453,152 @@ async fn owner_path_enforces_fleet_tenant_session_capacity_and_digest_invariants
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn owner_path_rejects_session_identity_move_outside_process_range() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; \
+             INSERT INTO runners (runner_id, tenant_id, state, created_at, updated_at, revoked_at) \
+             VALUES ('runner-range', 'tenant-a', 'active', 1, 1, NULL)"
+        ),
+    )
+    .await
+    .expect("create alternate runner through the authorization setup path");
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000021',clock_timestamp(),1,1,NULL), \
+             ('tenant-a','runner-range','00000000-0000-4000-8000-000000000021',clock_timestamp(),2,2,NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000021','00000000-0000-4000-8000-000000000022',1,1,clock_timestamp(),NULL,NULL); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create session and alternate process ranges through the owner path");
+
+    let error = owner_error(
+        &pool,
+        &schema,
+        "UPDATE runner_sessions SET runner_id = 'runner-range' \
+         WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a' \
+           AND session_id = '00000000-0000-4000-8000-000000000022'",
+    )
+    .await;
+    assert!(
+        error
+            .to_string()
+            .contains("session generation is outside process tombstone range")
+    );
+    let actual_runner: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT runner_id FROM \"{schema}\".runner_sessions \
+         WHERE tenant_id = 'tenant-a' \
+           AND session_id = '00000000-0000-4000-8000-000000000022'"
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("read unchanged session row");
+    assert_eq!(actual_runner, "runner-a");
+
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn owner_path_rejects_closed_tombstone_identity_rewrites_after_child_cleanup() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; \
+             INSERT INTO runners (runner_id, tenant_id, state, created_at, updated_at, revoked_at) \
+             VALUES ('runner-other', 'tenant-a', 'active', 1, 1, NULL)"
+        ),
+    )
+    .await
+    .expect("create alternate runner through the authorization setup path");
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000031',clock_timestamp(),3,4,clock_timestamp()); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000032',3,1,clock_timestamp(),clock_timestamp(),'closed'); \
+             DELETE FROM runner_sessions WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a' \
+               AND session_id = '00000000-0000-4000-8000-000000000032'; \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("clean detailed session rows while retaining the closed tombstone");
+
+    for assignment in [
+        "runner_id = 'runner-other'",
+        "process_instance_id = '00000000-0000-4000-8000-000000000033'",
+        "first_seen_at = first_seen_at + interval '1 second'",
+        "tenant_id = 'tenant-b'",
+        "first_session_generation = 2",
+        "last_session_generation = 5",
+        "closed_at = NULL",
+    ] {
+        let error = owner_error(
+            &pool,
+            &schema,
+            &format!(
+                "UPDATE runner_process_instances SET {assignment} \
+                 WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a' \
+                   AND process_instance_id = '00000000-0000-4000-8000-000000000031'"
+            ),
+        )
+        .await;
+        assert!(
+            error.to_string().contains("closed process tombstone"),
+            "assignment {assignment} must be rejected by the tombstone guard: {error}"
+        );
+    }
+
+    let tombstone: (String, String, String, i64, i64, bool) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT tenant_id, runner_id, process_instance_id::text, \
+                first_session_generation, last_session_generation, closed_at IS NOT NULL \
+         FROM \"{schema}\".runner_process_instances \
+         WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a' \
+           AND process_instance_id = '00000000-0000-4000-8000-000000000031'"
+        )))
+        .fetch_one(&pool)
+        .await
+        .expect("read retained closed tombstone");
+    assert_eq!(
+        tombstone,
+        (
+            "tenant-a".to_owned(),
+            "runner-a".to_owned(),
+            "00000000-0000-4000-8000-000000000031".to_owned(),
+            3,
+            4,
+            true,
+        )
+    );
+    let reuse = owner_error(
+        &pool,
+        &schema,
+        "INSERT INTO runner_process_instances VALUES \
+         ('tenant-a','runner-a','00000000-0000-4000-8000-000000000031',clock_timestamp(),5,5,NULL)",
+    )
+    .await;
+    assert!(reuse.to_string().contains("duplicate key"));
+
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseconds() {
     let (pool, schema) = migrated_pool().await;
     create_authorized_runner(&pool, &schema).await;
