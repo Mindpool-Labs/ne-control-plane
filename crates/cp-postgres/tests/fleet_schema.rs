@@ -4,9 +4,9 @@
 
 use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 
 static NEXT_VALUE: AtomicU64 = AtomicU64::new(0);
 const MIGRATION_0001: &str = include_str!("../migrations/0001_spent_attestation_nonces.sql");
@@ -195,6 +195,71 @@ fn basic_poll_sql(
              ),5000,15000,600 \
          )::text"
     )
+}
+
+fn lease_operation_poll_sql(
+    digest_byte: &str,
+    request_id: &str,
+    sequence: i64,
+    renewals: &str,
+    releases: &str,
+    terminal_reports: &str,
+) -> String {
+    format!(
+        "SELECT cp_fleet_poll( \
+             decode(repeat('11',32),'hex'),decode(repeat('{digest_byte}',32),'hex'), \
+             jsonb_build_object( \
+                 'process_instance_id','00000000-0000-4000-8000-000000000201', \
+                 'session',jsonb_build_object('session_id','00000000-0000-4000-8000-000000000202','generation',1), \
+                 'request_id','{request_id}','sequence',{sequence}, \
+                 'capacity',jsonb_build_object('revision',{sequence},'configured_workspace_ceiling',1,'registered_workspaces',0,'resident_workspaces',0,'runnable_workspaces',0,'allocated_cpu_millicores',0,'allocated_memory_bytes',0,'warm_pool_reserved_slots',0,'profiles',jsonb_build_array('standard'),'operations',jsonb_build_array('create')), \
+                 'supported_contracts','[]'::jsonb,'renewals','{renewals}'::jsonb, \
+                 'releases','{releases}'::jsonb,'terminal_reports','{terminal_reports}'::jsonb \
+             ),5000,15001,600 \
+         )::text"
+    )
+}
+
+async fn create_lease_operation_fixture(pool: &PgPool, schema: &str) {
+    create_authorized_runner(pool, schema).await;
+    raw(
+        pool,
+        format!(
+            "SET search_path TO \"{schema}\"; \
+             INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) \
+             VALUES ('runner-other','tenant-a','active',1,1,NULL)"
+        ),
+    )
+    .await
+    .expect("create alternate authorization parent");
+    raw(
+        pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000201',clock_timestamp(),1,2,NULL), \
+             ('tenant-a','runner-other','00000000-0000-4000-8000-000000000211',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000201','00000000-0000-4000-8000-000000000202',1,1,clock_timestamp(),NULL,NULL), \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000201','00000000-0000-4000-8000-000000000203',2,1,clock_timestamp(),clock_timestamp(),'closed'), \
+             ('tenant-a','runner-other','00000000-0000-4000-8000-000000000211','00000000-0000-4000-8000-000000000212',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs VALUES \
+             ('tenant-a','job-renew','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),3,'leased',NULL), \
+             ('tenant-a','job-release','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),3,'leased',NULL), \
+             ('tenant-a','job-release-last','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),1,'leased',NULL), \
+             ('tenant-a','job-wrong-session','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),3,'leased',NULL), \
+             ('tenant-a','job-other-runner','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),3,'leased',NULL); \
+             INSERT INTO job_attempts VALUES \
+             ('tenant-a','job-renew','00000000-0000-4000-8000-000000000202','runner-a','00000000-0000-4000-8000-000000000221',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL), \
+             ('tenant-a','job-release','00000000-0000-4000-8000-000000000202','runner-a','00000000-0000-4000-8000-000000000222',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL), \
+             ('tenant-a','job-release-last','00000000-0000-4000-8000-000000000202','runner-a','00000000-0000-4000-8000-000000000225',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL), \
+             ('tenant-a','job-wrong-session','00000000-0000-4000-8000-000000000203','runner-a','00000000-0000-4000-8000-000000000223',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL), \
+             ('tenant-a','job-other-runner','00000000-0000-4000-8000-000000000212','runner-other','00000000-0000-4000-8000-000000000224',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create leased-attempt fixture through the owner path");
 }
 
 async fn runtime_poll(pool: &PgPool, schema: &str, sql: String) -> Result<String, sqlx::Error> {
@@ -731,8 +796,8 @@ async fn maintenance_keeps_live_retry_history_and_assignment_uses_job_max_attemp
              ('tenant-a','history-job','ne.test.job','v1',decode(repeat('33',32),'hex'),1,1,clock_timestamp(),2,'ready',NULL), \
              ('tenant-a','max-one-job','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),1,'ready',NULL); \
              INSERT INTO job_attempts VALUES \
-             ('tenant-a','history-job','00000000-0000-4000-8000-000000000020','runner-a','00000000-0000-4000-8000-000000000021',1,clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days','failed_retryable',clock_timestamp()-interval '2 days','RETRY',0,0), \
-             ('tenant-a','max-one-job','00000000-0000-4000-8000-000000000020','runner-a','00000000-0000-4000-8000-000000000022',1,clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days','failed_retryable',clock_timestamp()-interval '2 days','RETRY',0,0); \
+             ('tenant-a','history-job','00000000-0000-4000-8000-000000000020','runner-a','00000000-0000-4000-8000-000000000021',1,clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days'+interval '1 second','failed_retryable',clock_timestamp()-interval '2 days','RETRY',0,0), \
+             ('tenant-a','max-one-job','00000000-0000-4000-8000-000000000020','runner-a','00000000-0000-4000-8000-000000000022',1,clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days'+interval '1 second','failed_retryable',clock_timestamp()-interval '2 days','RETRY',0,0); \
              RESET ROLE"
         ),
     )
@@ -1008,6 +1073,147 @@ async fn poll_rolls_back_valid_report_when_later_identity_mismatch_is_rejected()
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn poll_renews_and_releases_live_leases_with_exact_milliseconds() {
+    let (pool, schema) = migrated_pool().await;
+    create_lease_operation_fixture(&pool, &schema).await;
+
+    let response = runtime_poll(
+        &pool,
+        &schema,
+        lease_operation_poll_sql(
+            "a1",
+            "00000000-0000-4000-8000-000000000231",
+            2,
+            "[{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":1}]",
+            "[{\"job_id\":\"job-release-last\",\"lease_id\":\"00000000-0000-4000-8000-000000000225\",\"attempt_generation\":1},{\"job_id\":\"job-release\",\"lease_id\":\"00000000-0000-4000-8000-000000000222\",\"attempt_generation\":1}]",
+            "[]",
+        ),
+    )
+    .await
+    .expect("production runtime renews and releases its live leases");
+    assert!(response.contains("accepted"));
+
+    let renewed_milliseconds: i64 = sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM attempt.lease_expires_at - receipt.accepted_at) * 1000)::BIGINT \
+         FROM job_attempts attempt JOIN runner_poll_receipts receipt \
+           ON receipt.request_id = '00000000-0000-4000-8000-000000000231'::uuid \
+         WHERE attempt.job_id = 'job-renew'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read renewed exact lease duration");
+    assert_eq!(renewed_milliseconds, 15001);
+    let released: (String, bool, String) = sqlx::query_as(
+        "SELECT attempt.state, attempt.closed_at IS NOT NULL, job.state \
+         FROM job_attempts attempt JOIN jobs job \
+           ON job.tenant_id = attempt.tenant_id AND job.job_id = attempt.job_id \
+         WHERE attempt.job_id = 'job-release'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read released attempt and job");
+    assert_eq!(released, ("released".to_owned(), true, "ready".to_owned()));
+    let exhausted_release_state: String =
+        sqlx::query_scalar("SELECT state FROM jobs WHERE job_id = 'job-release-last'")
+            .fetch_one(&pool)
+            .await
+            .expect("read exhausted released job");
+    assert_eq!(exhausted_release_state, "dead_letter");
+
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn poll_rejects_invalid_or_conflicting_lease_operations_atomically() {
+    let (pool, schema) = migrated_pool().await;
+    create_lease_operation_fixture(&pool, &schema).await;
+    let before = durable_poll_state(&pool).await;
+
+    for (name, renewals, releases) in [
+        (
+            "wrong_runner",
+            "[{\"job_id\":\"job-other-runner\",\"lease_id\":\"00000000-0000-4000-8000-000000000224\",\"attempt_generation\":1}]",
+            "[]",
+        ),
+        (
+            "wrong_session",
+            "[{\"job_id\":\"job-wrong-session\",\"lease_id\":\"00000000-0000-4000-8000-000000000223\",\"attempt_generation\":1}]",
+            "[]",
+        ),
+        (
+            "wrong_lease",
+            "[{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000299\",\"attempt_generation\":1}]",
+            "[]",
+        ),
+        (
+            "wrong_generation",
+            "[{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":2}]",
+            "[]",
+        ),
+        (
+            "duplicate_renewal",
+            "[{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":1},{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":1}]",
+            "[]",
+        ),
+        (
+            "renewal_release_conflict",
+            "[{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":1}]",
+            "[{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":1}]",
+        ),
+    ] {
+        let error = runtime_poll_error(
+            &pool,
+            &schema,
+            lease_operation_poll_sql(
+                "a2",
+                "00000000-0000-4000-8000-000000000232",
+                2,
+                renewals,
+                releases,
+                "[]",
+            ),
+        )
+        .await;
+        assert!(error.contains("lease operation"), "{name}: {error}");
+        assert_eq!(
+            durable_poll_state(&pool).await,
+            before,
+            "{name} rolls back every poll mutation"
+        );
+    }
+
+    let oversized = format!(
+        "[{}]",
+        std::iter::repeat_n(
+            "{\"job_id\":\"job-renew\",\"lease_id\":\"00000000-0000-4000-8000-000000000221\",\"attempt_generation\":1}",
+            65,
+        )
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let response = runtime_poll(
+        &pool,
+        &schema,
+        lease_operation_poll_sql(
+            "a3",
+            "00000000-0000-4000-8000-000000000233",
+            2,
+            &oversized,
+            "[]",
+            "[]",
+        ),
+    )
+    .await
+    .expect("oversized operation list returns the fixed invalid-input response");
+    assert!(response.contains("invalid_input"));
+    assert_eq!(durable_poll_state(&pool).await, before);
+
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() {
     let (pool, schema) = migrated_pool().await;
     create_authorized_runner(&pool, &schema).await;
@@ -1088,7 +1294,9 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
     )
     .await
     .expect("exact retry replays");
-    assert_eq!(exact, forward);
+    assert!(forward.contains("\"replay_status\": \"fresh\""));
+    assert!(exact.contains("\"replay_status\": \"replayed\""));
+    assert_ne!(exact, forward, "exact retry overlays its immutable core");
     assert_eq!(durable_poll_state(&pool).await, forward_state);
 
     let stale = runtime_poll(
@@ -1140,7 +1348,7 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
          BEGIN \
              SET LOCAL ROLE cp_control_plane_owner; \
              UPDATE \"{schema}\".runner_sessions \
-             SET opened_at = clock_timestamp() - interval '4.999 seconds' \
+             SET opened_at = clock_timestamp() - interval '4.9 seconds' \
              WHERE session_id = '{old_session}'::uuid; \
              SET LOCAL ROLE cp_server_runtime; \
              SELECT \"{schema}\".cp_fleet_poll( \
@@ -1315,6 +1523,13 @@ async fn poll_lifecycle_precedes_replay_and_suspension_is_sanitized() {
             "suspended_runner",
             "UPDATE runners SET state = 'suspended' WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a'",
             "suspended_ack",
+        ),
+        (
+            "suspended_runner_with_revoked_certificate",
+            "UPDATE runners SET state = 'suspended' WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a'; \
+             UPDATE runner_certificates SET state = 'revoked', revoked_at = 2 \
+             WHERE certificate_sha256 = decode(repeat('11',32),'hex')",
+            "lifecycle_denied",
         ),
         (
             "revoked_certificate",
@@ -1573,7 +1788,7 @@ async fn exact_retry_replays_live_immutable_result_core() {
          INSERT INTO runner_sessions VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000071','00000000-0000-4000-8000-000000000072',1,1,clock_timestamp(),NULL,NULL); \
          INSERT INTO jobs VALUES ('tenant-a','job-replay-a','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'leased',NULL),('tenant-a','job-replay-b','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'leased',NULL); \
          INSERT INTO job_attempts VALUES ('tenant-a','job-replay-a','00000000-0000-4000-8000-000000000072','runner-a','00000000-0000-4000-8000-000000000081',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL),('tenant-a','job-replay-b','00000000-0000-4000-8000-000000000072','runner-a','00000000-0000-4000-8000-000000000082',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL); \
-         INSERT INTO runner_poll_receipts VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000071','00000000-0000-4000-8000-000000000073',1,decode(repeat('99',32),'hex'),'{{\"status\":\"accepted\",\"marker\":\"immutable\",\"leases\":[{{\"lease_id\":\"00000000-0000-4000-8000-000000000081\"}},{{\"lease_id\":\"00000000-0000-4000-8000-000000000082\"}}]}}'::jsonb,clock_timestamp(),clock_timestamp()+interval '1 hour'); RESET ROLE"
+         INSERT INTO runner_poll_receipts VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000071','00000000-0000-4000-8000-000000000073',1,decode(repeat('99',32),'hex'),'{{\"status\":\"accepted\",\"marker\":\"immutable\",\"replay_status\":\"fresh\",\"leases\":[{{\"lease_id\":\"00000000-0000-4000-8000-000000000081\"}},{{\"lease_id\":\"00000000-0000-4000-8000-000000000082\"}}]}}'::jsonb,clock_timestamp(),clock_timestamp()+interval '1 hour'); RESET ROLE"
     )).await.unwrap();
     let before: String = sqlx::query_scalar(
         "SELECT jsonb_build_object( \
@@ -1599,7 +1814,31 @@ async fn exact_retry_replays_live_immutable_result_core() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(response, stored);
+    let stored_replay_status: String =
+        sqlx::query_scalar("SELECT result_core ->> 'replay_status' FROM runner_poll_receipts")
+            .fetch_one(&pool)
+            .await
+            .expect("read stored immutable replay status");
+    let response_replay_status: String = sqlx::query_scalar("SELECT $1::jsonb ->> 'replay_status'")
+        .bind(&response)
+        .fetch_one(&pool)
+        .await
+        .expect("read response replay status");
+    let response_core: String = sqlx::query_scalar("SELECT ($1::jsonb - 'replay_status')::TEXT")
+        .bind(&response)
+        .fetch_one(&pool)
+        .await
+        .expect("remove response replay overlay");
+    let stored_core: String = sqlx::query_scalar(
+        "SELECT (result_core - 'replay_status')::TEXT FROM runner_poll_receipts",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("remove stored replay status");
+    assert_eq!(stored_replay_status, "fresh");
+    assert_eq!(response_replay_status, "replayed");
+    assert_eq!(response_core, stored_core);
+    assert_ne!(response, stored, "response overlays immutable result core");
     let after: String = sqlx::query_scalar(
         "SELECT jsonb_build_object( \
              'receipt', (SELECT result_core FROM runner_poll_receipts), \
@@ -1620,6 +1859,105 @@ async fn exact_retry_replays_live_immutable_result_core() {
             .await
             .unwrap();
     assert_eq!(attempts, 2);
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn exact_retry_locks_lease_before_sampling_expiry_time() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000101',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000101','00000000-0000-4000-8000-000000000102',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs VALUES ('tenant-a','job-replay-boundary','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'leased',NULL); \
+             INSERT INTO job_attempts VALUES ('tenant-a','job-replay-boundary','00000000-0000-4000-8000-000000000102','runner-a','00000000-0000-4000-8000-000000000103',1,clock_timestamp(),clock_timestamp()+interval '100 milliseconds','leased',NULL,NULL,NULL,NULL); \
+             INSERT INTO runner_poll_receipts VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000101','00000000-0000-4000-8000-000000000104',1,decode(repeat('ab',32),'hex'),'{{\"status\":\"accepted\",\"replay_status\":\"fresh\",\"leases\":[{{\"lease_id\":\"00000000-0000-4000-8000-000000000103\"}}]}}'::jsonb,clock_timestamp(),clock_timestamp()+interval '1 hour'); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create replay expiry-boundary fixture");
+
+    let mut blocker = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect owner lock holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_control_plane_owner; \
+         SELECT 1 FROM job_attempts \
+         WHERE lease_id = '00000000-0000-4000-8000-000000000103'::uuid FOR UPDATE"
+    )))
+    .execute(&mut blocker)
+    .await
+    .expect("hold the replay lease row lock");
+
+    let mut poll_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect production runtime poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut poll_connection)
+    .await
+    .expect("set production runtime role on poll connection");
+    let poll_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut poll_connection)
+        .await
+        .expect("read poll backend id");
+    let poll_task = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+            "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('ab',32),'hex'), \
+             '{\"process_instance_id\":\"00000000-0000-4000-8000-000000000101\",\"request_id\":\"00000000-0000-4000-8000-000000000104\",\"sequence\":1,\"capacity\":{},\"supported_contracts\":[],\"renewals\":[],\"releases\":[],\"terminal_reports\":[]}'::jsonb,5000,15000,600)::text"
+                .to_owned(),
+        ))
+        .fetch_one(&mut poll_connection)
+        .await
+    });
+
+    let mut observed_wait = false;
+    for _ in 0..20 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT wait_event_type = 'Lock' \
+                              FROM pg_stat_activity WHERE pid = $1), false)",
+        )
+        .bind(poll_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect poll lock wait");
+        if waiting {
+            observed_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed_wait,
+        "exact replay must wait on its referenced lease row"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sqlx::raw_sql(
+        "UPDATE job_attempts SET state = 'expired', closed_at = clock_timestamp() \
+         WHERE lease_id = '00000000-0000-4000-8000-000000000103'::uuid; COMMIT",
+    )
+    .execute(&mut blocker)
+    .await
+    .expect("close and release replay lease row lock");
+
+    let response = poll_task
+        .await
+        .expect("join blocked poll")
+        .expect("poll completes below its lock timeout");
+    assert!(response.contains("receipt_obsolete"), "{response}");
+    let stored_status: String =
+        sqlx::query_scalar("SELECT result_core ->> 'replay_status' FROM runner_poll_receipts")
+            .fetch_one(&pool)
+            .await
+            .expect("read unchanged receipt core");
+    assert_eq!(stored_status, "fresh");
+
     drop_schema(&pool, &schema).await;
 }
 

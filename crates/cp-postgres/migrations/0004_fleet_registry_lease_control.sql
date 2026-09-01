@@ -335,8 +335,11 @@ DECLARE
     v_current_process_id UUID;
     v_current_session_opened_at TIMESTAMPTZ;
     v_process_exists BOOLEAN := false;
+    v_receipt_exists BOOLEAN := false;
     v_existing_digest BYTEA;
     v_existing_result JSONB;
+    v_replay_lease RECORD;
+    v_replay_obsolete BOOLEAN := false;
     v_now TIMESTAMPTZ;
     v_result JSONB;
     v_candidate RECORD;
@@ -345,6 +348,10 @@ DECLARE
     v_report_job_id TEXT;
     v_report_lease_id UUID;
     v_report_generation INTEGER;
+    v_operation RECORD;
+    v_operation_job_id TEXT;
+    v_operation_lease_id UUID;
+    v_operation_generation INTEGER;
     v_expired RECORD;
     v_lease_id UUID;
     v_attempt_generation INTEGER;
@@ -383,21 +390,19 @@ BEGIN
     -- certificate share. Re-read lifecycle state from every locked row.
     SELECT state INTO v_tenant_state FROM %1$I.tenants
     WHERE tenant_id = v_tenant_id FOR SHARE;
-    IF v_tenant_state IS DISTINCT FROM 'active' THEN
-        RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
-    END IF;
     SELECT state INTO v_runner_state FROM %1$I.runners
     WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id FOR UPDATE;
-    IF v_runner_state = 'suspended' THEN
-        RETURN pg_catalog.jsonb_build_object('status', 'suspended_ack');
-    END IF;
-    IF v_runner_state IS DISTINCT FROM 'active' THEN
-        RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
-    END IF;
     SELECT state INTO v_certificate_state FROM %1$I.runner_certificates
     WHERE certificate_sha256 = p_certificate_sha256
       AND tenant_id = v_tenant_id AND runner_id = v_runner_id FOR SHARE;
-    IF v_certificate_state IS DISTINCT FROM 'active' THEN
+    IF v_tenant_state IS DISTINCT FROM 'active'
+       OR v_certificate_state IS DISTINCT FROM 'active'
+       OR v_runner_state IS DISTINCT FROM 'active' THEN
+        IF v_tenant_state = 'active'
+           AND v_certificate_state = 'active'
+           AND v_runner_state = 'suspended' THEN
+            RETURN pg_catalog.jsonb_build_object('status', 'suspended_ack');
+        END IF;
         RETURN pg_catalog.jsonb_build_object('status', 'lifecycle_denied');
     END IF;
 
@@ -424,6 +429,24 @@ BEGIN
           + pg_catalog.jsonb_array_length(p_request -> 'terminal_reports') > 64 THEN
         RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
     END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM (
+            SELECT value ->> 'job_id' AS job_id,
+                   (value ->> 'attempt_generation')::INTEGER AS attempt_generation
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'renewals')
+            UNION ALL
+            SELECT value ->> 'job_id', (value ->> 'attempt_generation')::INTEGER
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'releases')
+            UNION ALL
+            SELECT value ->> 'job_id', (value ->> 'attempt_generation')::INTEGER
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'terminal_reports')
+        ) operation
+        GROUP BY job_id, attempt_generation
+        HAVING pg_catalog.count(*) > 1
+    ) THEN
+        RAISE EXCEPTION 'duplicate lease operation';
+    END IF;
     IF p_request -> 'session' IS NOT NULL AND p_request -> 'session' <> 'null'::JSONB
        AND (pg_catalog.jsonb_typeof(p_request -> 'session') <> 'object'
             OR v_requested_session_id IS NULL OR v_requested_session_generation IS NULL
@@ -448,25 +471,144 @@ BEGIN
     FROM %1$I.runner_poll_receipts
     WHERE tenant_id = v_tenant_id AND runner_id = v_runner_id
       AND process_instance_id = v_process_id AND request_id = v_request_id FOR UPDATE;
-    v_now := pg_catalog.clock_timestamp();
+    v_receipt_exists := FOUND;
     IF v_process_exists AND v_process_closed_at IS NOT NULL THEN
         RETURN pg_catalog.jsonb_build_object('status', 'session_fenced');
     END IF;
-    IF FOUND THEN
+    IF v_receipt_exists THEN
         IF v_existing_digest <> p_request_sha256 THEN
             RETURN pg_catalog.jsonb_build_object('status', 'request_conflict');
         END IF;
-        IF EXISTS (
-            SELECT 1 FROM pg_catalog.jsonb_array_elements(v_existing_result -> 'leases') lease
-            LEFT JOIN %1$I.job_attempts attempt ON attempt.lease_id = (lease ->> 'lease_id')::UUID
-            WHERE attempt.lease_id IS NULL OR attempt.state <> 'leased' OR attempt.lease_expires_at <= v_now
-        ) THEN
+        FOR v_replay_lease IN
+            SELECT value
+            FROM pg_catalog.jsonb_array_elements(v_existing_result -> 'leases') value
+            ORDER BY value ->> 'lease_id'
+        LOOP
+            BEGIN
+                v_operation_lease_id := (v_replay_lease.value ->> 'lease_id')::UUID;
+            EXCEPTION WHEN invalid_text_representation THEN
+                v_replay_obsolete := true;
+                CONTINUE;
+            END;
+            SELECT a.state, a.lease_expires_at INTO v_attempt
+            FROM %1$I.job_attempts a
+            WHERE a.lease_id = v_operation_lease_id
+            FOR UPDATE;
+            IF NOT FOUND THEN
+                v_replay_obsolete := true;
+            END IF;
+        END LOOP;
+        v_now := pg_catalog.clock_timestamp();
+        FOR v_replay_lease IN
+            SELECT value
+            FROM pg_catalog.jsonb_array_elements(v_existing_result -> 'leases') value
+            ORDER BY value ->> 'lease_id'
+        LOOP
+            BEGIN
+                v_operation_lease_id := (v_replay_lease.value ->> 'lease_id')::UUID;
+            EXCEPTION WHEN invalid_text_representation THEN
+                v_replay_obsolete := true;
+                CONTINUE;
+            END;
+            SELECT a.state, a.lease_expires_at INTO v_attempt
+            FROM %1$I.job_attempts a
+            WHERE a.lease_id = v_operation_lease_id;
+            IF NOT FOUND OR v_attempt.state <> 'leased' OR v_attempt.lease_expires_at <= v_now THEN
+                v_replay_obsolete := true;
+            END IF;
+        END LOOP;
+        IF v_replay_obsolete THEN
             RETURN v_existing_result || pg_catalog.jsonb_build_object(
                 'replay_status', 'receipt_obsolete', 'leases', '[]'::JSONB
             );
         END IF;
-        RETURN v_existing_result;
+        RETURN v_existing_result || pg_catalog.jsonb_build_object('replay_status', 'replayed');
     END IF;
+
+    -- Validate and lock every requested lease mutation before the one call
+    -- timestamp. The UNION provides one stable tenant/job/attempt lock order
+    -- across renewals, releases, and terminal reports.
+    FOR v_operation IN
+        SELECT operation_kind, value
+        FROM (
+            SELECT 'renewal'::TEXT AS operation_kind, value
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'renewals') value
+            UNION ALL
+            SELECT 'release'::TEXT, value
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'releases') value
+            UNION ALL
+            SELECT 'terminal_report'::TEXT, value
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'terminal_reports') value
+        ) operation
+        ORDER BY value ->> 'job_id', (value ->> 'attempt_generation')::INTEGER, operation_kind
+    LOOP
+        BEGIN
+            v_operation_job_id := v_operation.value ->> 'job_id';
+            v_operation_lease_id := (v_operation.value ->> 'lease_id')::UUID;
+            v_operation_generation := (v_operation.value ->> 'attempt_generation')::INTEGER;
+        EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+            RAISE EXCEPTION 'invalid lease operation';
+        END;
+        IF v_operation_job_id IS NULL OR v_operation_lease_id IS NULL OR v_operation_generation <= 0 THEN
+            RAISE EXCEPTION 'invalid lease operation';
+        END IF;
+        IF v_operation.operation_kind = 'terminal_report' THEN
+            BEGIN
+                IF v_operation.value ->> 'outcome' NOT IN ('succeeded', 'failed_retryable', 'failed_terminal')
+                   OR v_operation.value ->> 'result_code' !~ '^[A-Z][A-Z0-9_]{0,63}$'
+                   OR (v_operation.value ->> 'cpu_milliseconds')::BIGINT < 0
+                   OR (v_operation.value ->> 'output_bytes')::BIGINT < 0 THEN
+                    RAISE EXCEPTION 'invalid terminal report';
+                END IF;
+            EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+                RAISE EXCEPTION 'invalid terminal report';
+            END;
+        END IF;
+        SELECT a.tenant_id, a.job_id, a.attempt_generation, a.state, a.lease_expires_at, j.max_attempts
+        INTO v_attempt
+        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+        WHERE a.tenant_id = v_tenant_id AND a.job_id = v_operation_job_id
+          AND a.runner_id = v_runner_id AND a.session_id = v_session_id
+          AND a.lease_id = v_operation_lease_id AND a.attempt_generation = v_operation_generation
+        FOR UPDATE OF a, j;
+        IF NOT FOUND OR v_attempt.state <> 'leased' THEN
+            IF v_operation.operation_kind = 'terminal_report' THEN
+                RAISE EXCEPTION 'terminal report does not match a live attempt';
+            END IF;
+            RAISE EXCEPTION 'lease operation does not match a live attempt';
+        END IF;
+    END LOOP;
+    -- Recovery and assignment can cross an expiry or ready-time boundary while
+    -- waiting. Lock every row that could participate first, then classify it
+    -- against the one authoritative timestamp below. SKIP LOCKED is confined
+    -- to candidate jobs.
+    FOR v_expired IN
+        SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
+        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+        WHERE a.tenant_id = v_tenant_id AND a.runner_id = v_runner_id AND a.state = 'leased'
+        ORDER BY a.tenant_id, a.job_id, a.attempt_generation
+        FOR UPDATE OF a, j
+    LOOP
+        NULL;
+    END LOOP;
+    FOR v_candidate IN
+        SELECT j.tenant_id, j.job_id
+        FROM %1$I.jobs j
+        WHERE j.tenant_id = v_tenant_id AND j.state = 'ready'
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.jsonb_array_elements(p_request -> 'terminal_reports') report
+              WHERE report ->> 'job_id' = j.job_id
+          )
+          AND EXISTS (
+              SELECT 1 FROM pg_catalog.jsonb_array_elements(p_request -> 'supported_contracts') contract
+              WHERE contract ->> 'id' = j.contract_id AND contract ->> 'version' = j.contract_version
+          )
+        ORDER BY j.priority DESC, j.ready_at, j.job_id
+        FOR UPDATE SKIP LOCKED
+    LOOP
+        NULL;
+    END LOOP;
+    v_now := pg_catalog.clock_timestamp();
 
     IF v_process_exists THEN
         IF v_session_id IS NULL OR v_current_process_id IS DISTINCT FROM v_process_id
@@ -541,6 +683,46 @@ BEGIN
         allocated_memory_bytes = EXCLUDED.allocated_memory_bytes,
         warm_pool_reserved_slots = EXCLUDED.warm_pool_reserved_slots,
         profiles = EXCLUDED.profiles, operations = EXCLUDED.operations;
+
+    FOR v_operation IN
+        SELECT operation_kind, value
+        FROM (
+            SELECT 'renewal'::TEXT AS operation_kind, value
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'renewals') value
+            UNION ALL
+            SELECT 'release'::TEXT, value
+            FROM pg_catalog.jsonb_array_elements(p_request -> 'releases') value
+        ) operation
+        ORDER BY value ->> 'job_id', (value ->> 'attempt_generation')::INTEGER, operation_kind
+    LOOP
+        v_operation_job_id := v_operation.value ->> 'job_id';
+        v_operation_lease_id := (v_operation.value ->> 'lease_id')::UUID;
+        v_operation_generation := (v_operation.value ->> 'attempt_generation')::INTEGER;
+        SELECT a.tenant_id, a.job_id, a.attempt_generation, a.state, a.lease_expires_at, j.max_attempts
+        INTO v_attempt
+        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+        WHERE a.tenant_id = v_tenant_id AND a.job_id = v_operation_job_id
+          AND a.runner_id = v_runner_id AND a.session_id = v_session_id
+          AND a.lease_id = v_operation_lease_id AND a.attempt_generation = v_operation_generation;
+        IF NOT FOUND OR v_attempt.state <> 'leased' OR v_attempt.lease_expires_at <= v_now THEN
+            RAISE EXCEPTION 'lease operation does not match a live attempt';
+        END IF;
+        IF v_operation.operation_kind = 'renewal' THEN
+            UPDATE %1$I.job_attempts
+            SET lease_expires_at = v_now + v_lease_interval
+            WHERE tenant_id = v_tenant_id AND job_id = v_operation_job_id
+              AND attempt_generation = v_operation_generation;
+        ELSE
+            UPDATE %1$I.job_attempts
+            SET state = 'released', closed_at = v_now
+            WHERE tenant_id = v_tenant_id AND job_id = v_operation_job_id
+              AND attempt_generation = v_operation_generation;
+            UPDATE %1$I.jobs SET
+                state = CASE WHEN v_operation_generation >= v_attempt.max_attempts THEN 'dead_letter' ELSE 'ready' END,
+                closed_at = CASE WHEN v_operation_generation >= v_attempt.max_attempts THEN v_now ELSE NULL END
+            WHERE tenant_id = v_tenant_id AND job_id = v_operation_job_id;
+        END IF;
+    END LOOP;
 
     -- Reports are locked in stable job/attempt order after the authorization,
     -- process, session, and receipt locks. Any invalid report raises, so the
