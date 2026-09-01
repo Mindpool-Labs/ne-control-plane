@@ -343,6 +343,7 @@ DECLARE
     v_now TIMESTAMPTZ;
     v_result JSONB;
     v_candidate RECORD;
+    v_candidate_job_ids TEXT[] := ARRAY[]::TEXT[];
     v_report RECORD;
     v_attempt RECORD;
     v_report_job_id TEXT;
@@ -579,18 +580,9 @@ BEGIN
         END IF;
     END LOOP;
     -- Recovery and assignment can cross an expiry or ready-time boundary while
-    -- waiting. Lock every row that could participate first, then classify it
-    -- against the one authoritative timestamp below. SKIP LOCKED is confined
-    -- to candidate jobs.
-    FOR v_expired IN
-        SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
-        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
-        WHERE a.tenant_id = v_tenant_id AND a.runner_id = v_runner_id AND a.state = 'leased'
-        ORDER BY a.tenant_id, a.job_id, a.attempt_generation
-        FOR UPDATE OF a, j
-    LOOP
-        NULL;
-    END LOOP;
+    -- waiting. Retain the bounded candidate set while it is locked, then use
+    -- only those identities after the one authoritative timestamp below.
+    -- SKIP LOCKED is confined to this candidate selection.
     FOR v_candidate IN
         SELECT j.tenant_id, j.job_id
         FROM %1$I.jobs j
@@ -604,7 +596,16 @@ BEGIN
               WHERE contract ->> 'id' = j.contract_id AND contract ->> 'version' = j.contract_version
           )
         ORDER BY j.priority DESC, j.ready_at, j.job_id
-        FOR UPDATE SKIP LOCKED
+        FOR UPDATE SKIP LOCKED LIMIT 16
+    LOOP
+        v_candidate_job_ids := pg_catalog.array_append(v_candidate_job_ids, v_candidate.job_id);
+    END LOOP;
+    FOR v_expired IN
+        SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
+        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+        WHERE a.tenant_id = v_tenant_id AND a.runner_id = v_runner_id AND a.state = 'leased'
+        ORDER BY a.tenant_id, a.job_id, a.attempt_generation
+        FOR UPDATE OF a, j
     LOOP
         NULL;
     END LOOP;
@@ -795,12 +796,13 @@ BEGIN
         WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id AND state = 'leased';
     END LOOP;
 
-    -- Candidate jobs are the only rows locked with SKIP LOCKED. The stable
-    -- priority/ready/job order avoids lock-order drift between runners.
+    -- Only pre-time retained candidate identities are eligible for assignment.
+    -- Their stable priority/ready/job order avoids assignment-order drift.
     FOR v_candidate IN
         SELECT j.tenant_id, j.job_id, j.contract_id, j.contract_version, j.payload_sha256, j.max_attempts
         FROM %1$I.jobs j
-        WHERE j.tenant_id = v_tenant_id AND j.state = 'ready' AND j.ready_at <= v_now
+        WHERE j.tenant_id = v_tenant_id AND j.job_id = ANY(v_candidate_job_ids)
+          AND j.state = 'ready' AND j.ready_at <= v_now
           AND NOT EXISTS (
               SELECT 1 FROM pg_catalog.jsonb_array_elements(p_request -> 'terminal_reports') report
               WHERE report ->> 'job_id' = j.job_id
@@ -810,7 +812,6 @@ BEGIN
               WHERE contract ->> 'id' = j.contract_id AND contract ->> 'version' = j.contract_version
           )
         ORDER BY j.priority DESC, j.ready_at, j.job_id
-        FOR UPDATE SKIP LOCKED LIMIT 16
     LOOP
         SELECT COALESCE(pg_catalog.max(attempt_generation), 0) + 1
         INTO v_attempt_generation FROM %1$I.job_attempts

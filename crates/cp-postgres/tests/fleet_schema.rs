@@ -197,6 +197,21 @@ fn basic_poll_sql(
     )
 }
 
+fn candidate_assignment_poll_sql(digest_byte: &str, request_id: &str, sequence: i64) -> String {
+    basic_poll_sql(
+        "11",
+        digest_byte,
+        "00000000-0000-4000-8000-000000000301",
+        request_id,
+        sequence,
+        Some(("00000000-0000-4000-8000-000000000302", 1)),
+    )
+    .replace(
+        "'supported_contracts','[]'::jsonb",
+        "'supported_contracts',jsonb_build_array(jsonb_build_object('id','ne.test.job','version','v1'))",
+    )
+}
+
 fn lease_operation_poll_sql(
     digest_byte: &str,
     request_id: &str,
@@ -894,6 +909,128 @@ async fn poll_assigns_ready_jobs_and_persists_immutable_lease_receipts() {
             .await
             .expect("inspect durable attempt");
     assert_eq!(leased, 1, "assignment is durable before response");
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn poll_uses_only_pre_time_locked_candidate_identities() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301','00000000-0000-4000-8000-000000000302',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs VALUES \
+             ('tenant-a','job-retained','ne.test.job','v1',decode(repeat('33',32),'hex'),1,10,clock_timestamp()-interval '1 second',2,'ready',NULL), \
+             ('tenant-a','job-newly-ready','ne.test.job','v1',decode(repeat('33',32),'hex'),1,1,clock_timestamp()-interval '1 second',2,'leased',NULL); \
+             INSERT INTO job_attempts VALUES \
+             ('tenant-a','job-newly-ready','00000000-0000-4000-8000-000000000302','runner-a','00000000-0000-4000-8000-000000000303',1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create candidate race fixture");
+
+    let mut blocker = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect owner lock holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_control_plane_owner; \
+         SELECT 1 FROM job_attempts \
+         WHERE lease_id = '00000000-0000-4000-8000-000000000303'::uuid FOR UPDATE"
+    )))
+    .execute(&mut blocker)
+    .await
+    .expect("hold the not-yet-ready lease row lock");
+
+    let mut poll_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect production runtime poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut poll_connection)
+    .await
+    .expect("set production runtime role on poll connection");
+    let poll_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut poll_connection)
+        .await
+        .expect("read poll backend id");
+    let poll_sql = candidate_assignment_poll_sql("d5", "00000000-0000-4000-8000-000000000304", 2);
+    let poll_task = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(poll_sql))
+            .fetch_one(&mut poll_connection)
+            .await
+    });
+
+    let mut observed_wait = false;
+    for _ in 0..20 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT wait_event_type = 'Lock' \
+                              FROM pg_stat_activity WHERE pid = $1), false)",
+        )
+        .bind(poll_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect poll lock wait");
+        if waiting {
+            observed_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed_wait,
+        "poll waits only after it has locked its pre-time candidate set"
+    );
+
+    sqlx::raw_sql(
+        "UPDATE job_attempts SET state = 'released', closed_at = clock_timestamp() \
+         WHERE lease_id = '00000000-0000-4000-8000-000000000303'::uuid; \
+         UPDATE jobs SET state = 'ready', closed_at = NULL WHERE job_id = 'job-newly-ready'; COMMIT",
+    )
+    .execute(&mut blocker)
+    .await
+    .expect("make the blocked job ready and release its lock");
+
+    let response = poll_task
+        .await
+        .expect("join blocked poll")
+        .expect("poll completes below its lock timeout");
+    assert!(response.contains("job-retained"), "{response}");
+    assert!(
+        !response.contains("job-newly-ready"),
+        "a job made ready after the retained pre-time set is excluded: {response}"
+    );
+    let retained_after_release: bool = sqlx::query_scalar(
+        "SELECT retained.leased_at >= released.closed_at \
+         FROM job_attempts retained CROSS JOIN job_attempts released \
+         WHERE retained.job_id = 'job-retained' AND retained.attempt_generation = 1 \
+           AND released.job_id = 'job-newly-ready' AND released.attempt_generation = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("compare retained lease time to causative release");
+    assert!(
+        retained_after_release,
+        "the authoritative lease time is sampled after the causative release"
+    );
+    let second_response = runtime_poll(
+        &pool,
+        &schema,
+        candidate_assignment_poll_sql("d6", "00000000-0000-4000-8000-000000000305", 3),
+    )
+    .await
+    .expect("later poll accepts the newly ready job");
+    assert!(
+        second_response.contains("job-newly-ready"),
+        "later poll may select the formerly excluded job: {second_response}"
+    );
     drop_schema(&pool, &schema).await;
 }
 
