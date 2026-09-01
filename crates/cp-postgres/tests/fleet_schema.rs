@@ -1036,6 +1036,65 @@ async fn poll_uses_only_pre_time_locked_candidate_identities() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn poll_assigns_currently_ready_job_when_future_candidates_fill_pre_time_order() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301','00000000-0000-4000-8000-000000000302',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs (tenant_id,job_id,contract_id,contract_version,payload_sha256,required_slots,priority,ready_at,max_attempts,state,closed_at) \
+             SELECT 'tenant-a','future-' || lpad(value::text,2,'0'),'ne.test.job','v1',decode(repeat('33',32),'hex'),1,100,clock_timestamp()+interval '1 hour',2,'ready',NULL \
+             FROM generate_series(1,16) value; \
+             INSERT INTO jobs VALUES \
+             ('tenant-a','currently-ready','ne.test.job','v1',decode(repeat('33',32),'hex'),1,1,clock_timestamp()-interval '1 second',2,'ready',NULL); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create future-candidate starvation fixture");
+
+    let response = runtime_poll(
+        &pool,
+        &schema,
+        candidate_assignment_poll_sql("d7", "00000000-0000-4000-8000-000000000306", 2),
+    )
+    .await
+    .expect("poll accepts a currently ready compatible job");
+    assert!(
+        response.contains("currently-ready"),
+        "an eligible lower-priority job is assigned: {response}"
+    );
+    assert!(
+        !response.contains("future-"),
+        "future-ready jobs are not leased: {response}"
+    );
+    let states: Vec<(String, String)> =
+        sqlx::query_as("SELECT job_id, state FROM jobs ORDER BY job_id")
+            .fetch_all(&pool)
+            .await
+            .expect("inspect assignment states");
+    assert!(
+        states
+            .iter()
+            .all(|(job_id, state)| job_id == "currently-ready" || state == "ready"),
+        "all future-ready jobs remain ready: {states:?}"
+    );
+    assert!(
+        states
+            .iter()
+            .any(|(job_id, state)| job_id == "currently-ready" && state == "leased"),
+        "the currently-ready job becomes leased: {states:?}"
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_applies_terminal_reports_before_new_assignment() {
     let (pool, schema) = migrated_pool().await;
     create_authorized_runner(&pool, &schema).await;

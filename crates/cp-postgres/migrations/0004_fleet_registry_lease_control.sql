@@ -580,7 +580,7 @@ BEGIN
         END IF;
     END LOOP;
     -- Recovery and assignment can cross an expiry or ready-time boundary while
-    -- waiting. Retain the bounded candidate set while it is locked, then use
+    -- waiting. Retain the compatible candidate set while it is locked, then use
     -- only those identities after the one authoritative timestamp below.
     -- SKIP LOCKED is confined to this candidate selection.
     FOR v_candidate IN
@@ -596,7 +596,7 @@ BEGIN
               WHERE contract ->> 'id' = j.contract_id AND contract ->> 'version' = j.contract_version
           )
         ORDER BY j.priority DESC, j.ready_at, j.job_id
-        FOR UPDATE SKIP LOCKED LIMIT 16
+        FOR UPDATE SKIP LOCKED
     LOOP
         v_candidate_job_ids := pg_catalog.array_append(v_candidate_job_ids, v_candidate.job_id);
     END LOOP;
@@ -812,6 +812,7 @@ BEGIN
               WHERE contract ->> 'id' = j.contract_id AND contract ->> 'version' = j.contract_version
           )
         ORDER BY j.priority DESC, j.ready_at, j.job_id
+        LIMIT 16
     LOOP
         SELECT COALESCE(pg_catalog.max(attempt_generation), 0) + 1
         INTO v_attempt_generation FROM %1$I.job_attempts
