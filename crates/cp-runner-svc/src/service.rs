@@ -4,6 +4,8 @@ use ne_protocol::fleet::FleetPollResponse;
 
 use crate::{FleetServiceError, ValidatedFleetPoll};
 
+const MIN_RECEIPT_RETENTION_SECONDS: i64 = 600;
+
 /// Certificate-derived identity for a production fleet poll.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FleetPrincipal([u8; 32]);
@@ -74,7 +76,7 @@ impl FleetStoreSettings {
         if self.poll_interval_ms == 0
             || self.lease_duration_ms == 0
             || u64::from(self.lease_duration_ms) < minimum_lease
-            || self.receipt_retention_seconds < self.retry_window_seconds()?
+            || self.receipt_retention_seconds < MIN_RECEIPT_RETENTION_SECONDS
             || self.attempt_retention_seconds < self.receipt_retention_seconds
         {
             return Err(FleetServiceError::InvalidSettings);
@@ -105,14 +107,6 @@ impl FleetStoreSettings {
     pub fn stale_capacity_after_seconds(self) -> Result<i32, FleetServiceError> {
         i32::try_from(self.lease_duration_seconds()?)
             .map_err(|_| FleetServiceError::InvalidSettings)
-    }
-
-    fn retry_window_seconds(self) -> Result<i64, FleetServiceError> {
-        let retry_millis = u64::from(self.poll_interval_ms)
-            .checked_mul(3)
-            .and_then(|value| value.checked_add(u64::from(self.lease_duration_ms)))
-            .ok_or(FleetServiceError::InvalidSettings)?;
-        milliseconds_to_seconds(retry_millis)
     }
 
     fn lease_duration_seconds(self) -> Result<i64, FleetServiceError> {
@@ -427,11 +421,11 @@ mod tests {
         let settings = FleetStoreSettings {
             poll_interval_ms: 5_000,
             lease_duration_ms: 15_000,
-            receipt_retention_seconds: 30,
-            attempt_retention_seconds: 60,
+            receipt_retention_seconds: 600,
+            attempt_retention_seconds: 900,
         };
         assert_eq!(settings.validate(), Ok(settings));
-        assert_eq!(settings.session_retention_seconds(), Ok(75));
+        assert_eq!(settings.session_retention_seconds(), Ok(915));
         assert_eq!(settings.stale_capacity_after_seconds(), Ok(15));
 
         for invalid in [
@@ -440,16 +434,38 @@ mod tests {
                 ..settings
             },
             FleetStoreSettings {
-                receipt_retention_seconds: 29,
+                receipt_retention_seconds: 599,
                 ..settings
             },
             FleetStoreSettings {
-                attempt_retention_seconds: 29,
+                attempt_retention_seconds: 599,
                 ..settings
             },
         ] {
             assert_eq!(invalid.validate(), Err(FleetServiceError::InvalidSettings));
         }
+    }
+
+    /// A receipt must outlive the full client retry window, not only several
+    /// ordinary polls. This catches a shortened replay window.
+    #[test]
+    fn receipt_retention_has_a_600_second_boundary() {
+        let settings = FleetStoreSettings {
+            poll_interval_ms: 5_000,
+            lease_duration_ms: 15_000,
+            receipt_retention_seconds: 600,
+            attempt_retention_seconds: 900,
+        };
+
+        assert_eq!(settings.validate(), Ok(settings));
+        assert_eq!(
+            FleetStoreSettings {
+                receipt_retention_seconds: 599,
+                ..settings
+            }
+            .validate(),
+            Err(FleetServiceError::InvalidSettings)
+        );
     }
 
     fn request() -> ValidatedFleetPoll {
