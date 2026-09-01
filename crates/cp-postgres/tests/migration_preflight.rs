@@ -178,7 +178,8 @@ async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
          FROM pg_catalog.pg_proc p \
          WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
            AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
-                             'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range')",
+                             'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range', \
+                             'cp_guard_runner_session_generation')",
     )
     .bind(schema)
     .fetch_one(pool)
@@ -186,7 +187,7 @@ async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
     .expect("enumerate fleet functions");
     assert_eq!(
         fleet_functions,
-        "cp_fleet_maintain(integer, integer, bigint, integer),cp_fleet_poll(bytea, bytea, jsonb, integer, integer, bigint),cp_guard_job_attempt_generation(),cp_guard_process_generation_range()"
+        "cp_fleet_maintain(integer, integer, bigint, integer),cp_fleet_poll(bytea, bytea, jsonb, integer, integer, bigint),cp_guard_job_attempt_generation(),cp_guard_process_generation_range(),cp_guard_runner_session_generation()"
     );
 
     for (signature, runtime_execute) in [
@@ -197,6 +198,7 @@ async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
         ("cp_fleet_maintain(integer,integer,bigint,integer)", true),
         ("cp_guard_job_attempt_generation()", false),
         ("cp_guard_process_generation_range()", false),
+        ("cp_guard_runner_session_generation()", false),
     ] {
         let safe: bool = sqlx::query_scalar(
             "SELECT p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
@@ -287,7 +289,8 @@ async fn assert_no_fleet_objects(pool: &PgPool, schema: &str) {
              SELECT count(*) FROM pg_catalog.pg_proc p \
              WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
                AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
-                                 'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range') \
+                                 'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range', \
+                                 'cp_guard_runner_session_generation') \
            )",
     )
     .bind(schema)
@@ -874,7 +877,8 @@ async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_
         "SELECT count(*)::BIGINT FROM pg_catalog.pg_proc p \
          WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
            AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
-                             'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range')",
+                             'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range', \
+                             'cp_guard_runner_session_generation')",
     )
     .bind(&object_schema)
     .fetch_one(&pool)

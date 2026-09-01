@@ -110,7 +110,7 @@ async fn create_report_failure_fixture(pool: &PgPool, schema: &str) {
         format!(
             "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
              INSERT INTO runner_process_instances VALUES \
-             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000101',clock_timestamp(),1,1,NULL), \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000101',clock_timestamp(),1,2,NULL), \
              ('tenant-a','runner-other','00000000-0000-4000-8000-000000000103',clock_timestamp(),1,1,NULL); \
              INSERT INTO runner_sessions VALUES \
              ('tenant-a','runner-a','00000000-0000-4000-8000-000000000101','00000000-0000-4000-8000-000000000102',1,1,clock_timestamp(),NULL,NULL), \
@@ -233,7 +233,7 @@ async fn owner_path_enforces_fleet_tenant_session_capacity_and_digest_invariants
         format!(
             "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
              INSERT INTO runner_process_instances (tenant_id, runner_id, process_instance_id, first_seen_at, first_session_generation, last_session_generation, closed_at) \
-             VALUES ('tenant-a', 'runner-a', '00000000-0000-4000-8000-000000000001', clock_timestamp(), 1, 1, NULL); \
+             VALUES ('tenant-a', 'runner-a', '00000000-0000-4000-8000-000000000001', clock_timestamp(), 1, 2, NULL); \
              INSERT INTO runner_sessions (tenant_id, runner_id, process_instance_id, session_id, session_generation, last_sequence, opened_at, closed_at, close_reason) \
              VALUES ('tenant-a', 'runner-a', '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002', 1, 1, clock_timestamp(), NULL, NULL); \
              RESET ROLE"
@@ -259,6 +259,19 @@ async fn owner_path_enforces_fleet_tenant_session_capacity_and_digest_invariants
     )
     .await;
     assert!(invalid_capacity.to_string().contains("check constraint"));
+
+    let contradictory_capacity_generation = owner_error(
+        &pool,
+        &schema,
+        "INSERT INTO runner_capacity_current (tenant_id, runner_id, session_id, session_generation, accepted_at, revision, configured_workspace_ceiling, registered_workspaces, resident_workspaces, runnable_workspaces, allocated_cpu_millicores, allocated_memory_bytes, warm_pool_reserved_slots, profiles, operations) \
+         VALUES ('tenant-a', 'runner-a', '00000000-0000-4000-8000-000000000002', 2, clock_timestamp(), 1, 1, 0, 0, 0, 0, 0, 0, '[\"standard\"]'::jsonb, '[\"create\"]'::jsonb)",
+    )
+    .await;
+    assert!(
+        contradictory_capacity_generation
+            .to_string()
+            .contains("foreign key")
+    );
 
     let invalid_digest = owner_error(
         &pool,
@@ -304,6 +317,73 @@ async fn owner_path_enforces_fleet_tenant_session_capacity_and_digest_invariants
         decreasing_tombstone_range
             .to_string()
             .contains("process generation range cannot decrease")
+    );
+
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000011',clock_timestamp(),3,4,clock_timestamp()); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000011','00000000-0000-4000-8000-000000000012',3,1,clock_timestamp(),clock_timestamp(),'closed'); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .unwrap();
+    let out_of_range_session_generation = owner_error(
+        &pool,
+        &schema,
+        "INSERT INTO runner_sessions VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000011','00000000-0000-4000-8000-000000000013',2,1,clock_timestamp(),clock_timestamp(),'closed')",
+    )
+    .await;
+    assert!(
+        out_of_range_session_generation
+            .to_string()
+            .contains("session generation is outside process tombstone range")
+    );
+    let tombstone_reopen = owner_error(
+        &pool,
+        &schema,
+        "UPDATE runner_process_instances SET closed_at = NULL WHERE process_instance_id = '00000000-0000-4000-8000-000000000011'",
+    )
+    .await;
+    assert!(
+        tombstone_reopen
+            .to_string()
+            .contains("closed process tombstone")
+    );
+    let tombstone_range_rewrite = owner_error(
+        &pool,
+        &schema,
+        "UPDATE runner_process_instances SET last_session_generation = 5 WHERE process_instance_id = '00000000-0000-4000-8000-000000000011'",
+    )
+    .await;
+    assert!(
+        tombstone_range_rewrite
+            .to_string()
+            .contains("closed process tombstone")
+    );
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             DELETE FROM runner_sessions WHERE session_id = '00000000-0000-4000-8000-000000000012'; RESET ROLE"
+        ),
+    )
+    .await
+    .unwrap();
+    let tombstone_delete = owner_error(
+        &pool,
+        &schema,
+        "DELETE FROM runner_process_instances WHERE process_instance_id = '00000000-0000-4000-8000-000000000011'",
+    )
+    .await;
+    assert!(
+        tombstone_delete
+            .to_string()
+            .contains("closed process tombstone")
     );
 
     raw(
@@ -368,6 +448,194 @@ async fn owner_path_enforces_fleet_tenant_session_capacity_and_digest_invariants
     .await;
     assert!(parent_before_children.to_string().contains("foreign key"));
 
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseconds() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000014',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_poll_receipts VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000014','00000000-0000-4000-8000-000000000015',1,decode(repeat('aa',32),'hex'),'{{}}'::jsonb,clock_timestamp()-interval '2 hours',clock_timestamp()-interval '1 hour'); \
+             INSERT INTO jobs VALUES ('tenant-a','duration-job','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL); RESET ROLE"
+        ),
+    )
+    .await
+    .unwrap();
+
+    for call in [
+        "SELECT cp_fleet_maintain(NULL,1,600,1)::text",
+        "SELECT cp_fleet_maintain(1,NULL,600,1)::text",
+        "SELECT cp_fleet_maintain(1,1,NULL,1)::text",
+        "SELECT cp_fleet_maintain(1,1,600,NULL)::text",
+        "SELECT cp_fleet_maintain(0,1,600,1)::text",
+        "SELECT cp_fleet_maintain(10001,1,600,1)::text",
+        "SELECT cp_fleet_maintain(1,1,31536001,1)::text",
+        "SELECT cp_fleet_maintain(1,1,9223372036854775807,1)::text",
+    ] {
+        raw(
+            &pool,
+            format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
+        )
+        .await
+        .unwrap();
+        let result: String = sqlx::query_scalar(sqlx::AssertSqlSafe(call.to_owned()))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+        assert!(result.contains("invalid_input"), "{call}: {result}");
+        let receipts: i64 = sqlx::query_scalar("SELECT count(*)::BIGINT FROM runner_poll_receipts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            receipts, 1,
+            "rejected maintenance call must not delete rows"
+        );
+    }
+
+    raw(
+        &pool,
+        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
+    )
+    .await
+    .unwrap();
+    let maximum_maintenance: String =
+        sqlx::query_scalar("SELECT cp_fleet_maintain(10000,10000,31536000,31536000)::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    assert!(!maximum_maintenance.contains("invalid_input"));
+
+    for settings in [
+        "NULL,15001,600",
+        "5000,NULL,600",
+        "5000,15001,NULL",
+        "5000,86400001,600",
+        "5000,15001,31536001",
+    ] {
+        let sql = basic_poll_sql(
+            "11",
+            "b1",
+            "00000000-0000-4000-8000-000000000016",
+            "00000000-0000-4000-8000-000000000017",
+            1,
+            None,
+        )
+        .replace("5000,15000,600", settings);
+        let result = runtime_poll(&pool, &schema, sql).await.unwrap();
+        assert!(result.contains("invalid_input"), "{settings}: {result}");
+    }
+
+    let exact_lease_sql = basic_poll_sql(
+        "11",
+        "b2",
+        "00000000-0000-4000-8000-000000000016",
+        "00000000-0000-4000-8000-000000000018",
+        1,
+        None,
+    )
+    .replace(
+        "'supported_contracts','[]'::jsonb",
+        "'supported_contracts',jsonb_build_array(jsonb_build_object('id','ne.test.job','version','v1'))",
+    )
+    .replace("5000,15000,600", "5000,15001,600");
+    let exact_lease = runtime_poll(&pool, &schema, exact_lease_sql).await.unwrap();
+    assert!(exact_lease.contains("duration-job"));
+    let lease_milliseconds: i64 = sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM lease_expires_at - leased_at) * 1000)::BIGINT \
+         FROM job_attempts WHERE job_id = 'duration-job'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lease_milliseconds, 15001);
+    let exact_duration_boundaries: (bool, bool, bool) = sqlx::query_as(
+        "SELECT leased_at + interval '15001 milliseconds' - interval '1 microsecond' < lease_expires_at, \
+                leased_at + interval '15001 milliseconds' = lease_expires_at, \
+                leased_at + interval '15001 milliseconds' + interval '1 microsecond' > lease_expires_at \
+         FROM job_attempts WHERE job_id = 'duration-job'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(exact_duration_boundaries, (true, true, true));
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn maintenance_keeps_live_retry_history_and_assignment_uses_job_max_attempts() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000019',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES ('tenant-a','runner-a','00000000-0000-4000-8000-000000000019','00000000-0000-4000-8000-000000000020',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs VALUES \
+             ('tenant-a','history-job','ne.test.job','v1',decode(repeat('33',32),'hex'),1,1,clock_timestamp(),2,'ready',NULL), \
+             ('tenant-a','max-one-job','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),1,'ready',NULL); \
+             INSERT INTO job_attempts VALUES \
+             ('tenant-a','history-job','00000000-0000-4000-8000-000000000020','runner-a','00000000-0000-4000-8000-000000000021',1,clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days','failed_retryable',clock_timestamp()-interval '2 days','RETRY',0,0), \
+             ('tenant-a','max-one-job','00000000-0000-4000-8000-000000000020','runner-a','00000000-0000-4000-8000-000000000022',1,clock_timestamp()-interval '2 days',clock_timestamp()-interval '2 days','failed_retryable',clock_timestamp()-interval '2 days','RETRY',0,0); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .unwrap();
+    raw(
+        &pool,
+        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
+    )
+    .await
+    .unwrap();
+    let _: String = sqlx::query_scalar("SELECT cp_fleet_maintain(100,100,600,1)::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    let retained_history: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM job_attempts WHERE job_id IN ('history-job','max-one-job')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retained_history, 2,
+        "live jobs retain closed attempt history"
+    );
+
+    let assignment_sql = basic_poll_sql(
+        "11",
+        "b3",
+        "00000000-0000-4000-8000-000000000019",
+        "00000000-0000-4000-8000-000000000023",
+        2,
+        Some(("00000000-0000-4000-8000-000000000020", 1)),
+    )
+    .replace(
+        "'supported_contracts','[]'::jsonb",
+        "'supported_contracts',jsonb_build_array(jsonb_build_object('id','ne.test.job','version','v1'))",
+    );
+    let assignment = runtime_poll(&pool, &schema, assignment_sql).await.unwrap();
+    assert!(assignment.contains("history-job"));
+    let attempts_and_state: (i64, String) = sqlx::query_as(
+        "SELECT (SELECT max(attempt_generation)::BIGINT FROM job_attempts WHERE job_id='history-job'), \
+                (SELECT state FROM jobs WHERE job_id='max-one-job')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts_and_state, (2, "dead_letter".to_owned()));
     drop_schema(&pool, &schema).await;
 }
 

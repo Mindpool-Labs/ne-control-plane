@@ -61,8 +61,9 @@ BEGIN
     ) OR EXISTS (
         SELECT 1 FROM pg_catalog.pg_proc function_row
         WHERE function_row.pronamespace = v_schema_oid
-          AND function_row.proname IN ('cp_fleet_poll', 'cp_fleet_maintain',
-              'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range')
+        AND function_row.proname IN ('cp_fleet_poll', 'cp_fleet_maintain',
+              'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range',
+              'cp_guard_runner_session_generation')
     ) THEN
         RAISE EXCEPTION 'fleet migration target already contains fleet objects';
     END IF;
@@ -103,6 +104,7 @@ CREATE TABLE %1$I.runner_sessions (
     close_reason TEXT,
     PRIMARY KEY (tenant_id, runner_id, session_id),
     UNIQUE (tenant_id, runner_id, session_generation),
+    UNIQUE (tenant_id, runner_id, session_id, session_generation),
     FOREIGN KEY (tenant_id, runner_id, process_instance_id)
         REFERENCES %1$I.runner_process_instances(tenant_id, runner_id, process_instance_id) ON DELETE RESTRICT,
     CHECK ((closed_at IS NULL) = (close_reason IS NULL)),
@@ -132,8 +134,8 @@ CREATE TABLE %1$I.runner_capacity_current (
     profiles JSONB NOT NULL CHECK (jsonb_typeof(profiles) = 'array'),
     operations JSONB NOT NULL CHECK (jsonb_typeof(operations) = 'array'),
     PRIMARY KEY (tenant_id, runner_id),
-    FOREIGN KEY (tenant_id, runner_id, session_id)
-        REFERENCES %1$I.runner_sessions(tenant_id, runner_id, session_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, runner_id, session_id, session_generation)
+        REFERENCES %1$I.runner_sessions(tenant_id, runner_id, session_id, session_generation) ON DELETE RESTRICT,
     CHECK (runnable_workspaces <= registered_workspaces),
     CHECK (registered_workspaces <= resident_workspaces),
     CHECK (registered_workspaces + warm_pool_reserved_slots <= configured_workspace_ceiling)
@@ -243,6 +245,18 @@ SECURITY DEFINER
 SET search_path = pg_catalog
 AS $guard$
 BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.closed_at IS NOT NULL THEN
+            RAISE EXCEPTION 'closed process tombstone cannot be deleted';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF OLD.closed_at IS NOT NULL
+       AND (NEW.closed_at IS NULL
+            OR NEW.first_session_generation <> OLD.first_session_generation
+            OR NEW.last_session_generation <> OLD.last_session_generation) THEN
+        RAISE EXCEPTION 'closed process tombstone cannot be reopened or rewritten';
+    END IF;
     IF NEW.first_session_generation <> OLD.first_session_generation
        OR NEW.last_session_generation < OLD.last_session_generation THEN
         RAISE EXCEPTION 'process generation range cannot decrease';
@@ -252,8 +266,37 @@ END
 $guard$;
 
 CREATE TRIGGER runner_process_instances_generation_monotonic
-BEFORE UPDATE ON %1$I.runner_process_instances
+BEFORE UPDATE OR DELETE ON %1$I.runner_process_instances
 FOR EACH ROW EXECUTE FUNCTION %1$I.cp_guard_process_generation_range();
+
+CREATE FUNCTION %1$I.cp_guard_runner_session_generation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $guard$
+DECLARE
+    v_first_generation BIGINT;
+    v_last_generation BIGINT;
+BEGIN
+    SELECT process.first_session_generation, process.last_session_generation
+    INTO v_first_generation, v_last_generation
+    FROM %1$I.runner_process_instances process
+    WHERE process.tenant_id = NEW.tenant_id
+      AND process.runner_id = NEW.runner_id
+      AND process.process_instance_id = NEW.process_instance_id;
+    IF NOT FOUND
+       OR NEW.session_generation < v_first_generation
+       OR NEW.session_generation > v_last_generation THEN
+        RAISE EXCEPTION 'session generation is outside process tombstone range';
+    END IF;
+    RETURN NEW;
+END
+$guard$;
+
+CREATE TRIGGER runner_sessions_generation_in_process_range
+BEFORE INSERT OR UPDATE OF process_instance_id, session_generation ON %1$I.runner_sessions
+FOR EACH ROW EXECUTE FUNCTION %1$I.cp_guard_runner_session_generation();
 $fleet_guards$, v_schema);
 
     EXECUTE pg_catalog.format($fleet_poll$
@@ -301,18 +344,27 @@ DECLARE
     v_expired RECORD;
     v_lease_id UUID;
     v_attempt_generation INTEGER;
+    v_lease_interval INTERVAL;
     v_leases JSONB := '[]'::JSONB;
 BEGIN
     PERFORM pg_catalog.set_config('lock_timeout', '250ms', true);
     PERFORM pg_catalog.set_config('statement_timeout', '2s', true);
-    IF pg_catalog.octet_length(p_certificate_sha256) <> 32
+    IF p_certificate_sha256 IS NULL
+       OR p_request_sha256 IS NULL
+       OR p_request IS NULL
+       OR p_poll_delay_ms IS NULL
+       OR p_lease_duration_ms IS NULL
+       OR p_receipt_retention_seconds IS NULL
+       OR pg_catalog.octet_length(p_certificate_sha256) <> 32
        OR pg_catalog.octet_length(p_request_sha256) <> 32
        OR p_poll_delay_ms NOT BETWEEN 5000 AND 60000
-       OR p_lease_duration_ms < p_poll_delay_ms * 3
-       OR p_receipt_retention_seconds < 600
+       OR p_lease_duration_ms < 3::BIGINT * p_poll_delay_ms
+       OR p_lease_duration_ms > 86400000
+       OR p_receipt_retention_seconds NOT BETWEEN 600 AND 31536000
        OR pg_catalog.jsonb_typeof(p_request) <> 'object' THEN
         RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
     END IF;
+    v_lease_interval := p_lease_duration_ms * INTERVAL '1 millisecond';
 
     -- The unlocked fingerprint lookup identifies the lock targets only. It is
     -- never an authorization decision and request JSON cannot choose identity.
@@ -560,7 +612,7 @@ BEGIN
     -- Candidate jobs are the only rows locked with SKIP LOCKED. The stable
     -- priority/ready/job order avoids lock-order drift between runners.
     FOR v_candidate IN
-        SELECT j.tenant_id, j.job_id, j.contract_id, j.contract_version, j.payload_sha256
+        SELECT j.tenant_id, j.job_id, j.contract_id, j.contract_version, j.payload_sha256, j.max_attempts
         FROM %1$I.jobs j
         WHERE j.tenant_id = v_tenant_id AND j.state = 'ready' AND j.ready_at <= v_now
           AND NOT EXISTS (
@@ -577,7 +629,7 @@ BEGIN
         SELECT COALESCE(pg_catalog.max(attempt_generation), 0) + 1
         INTO v_attempt_generation FROM %1$I.job_attempts
         WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
-        IF v_attempt_generation > 16 THEN
+        IF v_attempt_generation > v_candidate.max_attempts THEN
             UPDATE %1$I.jobs SET state = 'dead_letter', closed_at = v_now
             WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
             CONTINUE;
@@ -594,14 +646,14 @@ BEGIN
         ) VALUES (
             v_candidate.tenant_id, v_candidate.job_id, v_session_id, v_runner_id,
             v_lease_id, v_attempt_generation, v_now,
-            v_now + pg_catalog.make_interval(secs => p_lease_duration_ms / 1000),
+            v_now + v_lease_interval,
             'leased', NULL, NULL, NULL, NULL
         );
         UPDATE %1$I.jobs SET state = 'leased' WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
         v_leases := v_leases || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
             'job_id', v_candidate.job_id, 'lease_id', v_lease_id,
             'attempt_generation', v_attempt_generation,
-            'lease_expires_at_unix_ms', pg_catalog.floor(pg_catalog.date_part('epoch', v_now + pg_catalog.make_interval(secs => p_lease_duration_ms / 1000)) * 1000)::BIGINT,
+            'lease_expires_at_unix_ms', pg_catalog.floor(pg_catalog.date_part('epoch', v_now + v_lease_interval) * 1000)::BIGINT,
             'contract', pg_catalog.jsonb_build_object('id', v_candidate.contract_id, 'version', v_candidate.contract_version),
             'payload_digest', pg_catalog.encode(v_candidate.payload_sha256, 'hex')
         ));
@@ -646,10 +698,14 @@ DECLARE
 BEGIN
     PERFORM pg_catalog.set_config('lock_timeout', '250ms', true);
     PERFORM pg_catalog.set_config('statement_timeout', '2s', true);
-    IF p_receipt_row_limit NOT BETWEEN 1 AND 10000
+    IF p_receipt_row_limit IS NULL
+       OR p_other_row_limit IS NULL
+       OR p_attempt_retention_seconds IS NULL
+       OR p_stale_capacity_threshold_seconds IS NULL
+       OR p_receipt_row_limit NOT BETWEEN 1 AND 10000
        OR p_other_row_limit NOT BETWEEN 1 AND 10000
-       OR p_attempt_retention_seconds < 600
-       OR p_stale_capacity_threshold_seconds < 1 THEN
+       OR p_attempt_retention_seconds NOT BETWEEN 600 AND 31536000
+       OR p_stale_capacity_threshold_seconds NOT BETWEEN 1 AND 31536000 THEN
         RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
     END IF;
     v_session_retention_seconds := p_attempt_retention_seconds + 86400;
@@ -666,6 +722,12 @@ BEGIN
     WITH victims AS (
         SELECT ctid FROM %1$I.job_attempts
         WHERE closed_at IS NOT NULL AND closed_at <= v_now - pg_catalog.make_interval(secs => p_attempt_retention_seconds)
+          AND NOT EXISTS (
+              SELECT 1 FROM %1$I.jobs job
+              WHERE job.tenant_id = job_attempts.tenant_id
+                AND job.job_id = job_attempts.job_id
+                AND job.state IN ('ready', 'leased')
+          )
         ORDER BY closed_at LIMIT p_other_row_limit
     ), deleted AS (
         DELETE FROM %1$I.job_attempts a USING victims v WHERE a.ctid = v.ctid RETURNING 1
@@ -702,7 +764,8 @@ $fleet_maintain$, v_schema);
         'ALTER FUNCTION %1$I.cp_fleet_poll(BYTEA, BYTEA, JSONB, INTEGER, INTEGER, BIGINT) OWNER TO cp_control_plane_owner;
          ALTER FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) OWNER TO cp_control_plane_owner;
          ALTER FUNCTION %1$I.cp_guard_job_attempt_generation() OWNER TO cp_control_plane_owner;
-         ALTER FUNCTION %1$I.cp_guard_process_generation_range() OWNER TO cp_control_plane_owner',
+         ALTER FUNCTION %1$I.cp_guard_process_generation_range() OWNER TO cp_control_plane_owner;
+         ALTER FUNCTION %1$I.cp_guard_runner_session_generation() OWNER TO cp_control_plane_owner',
         v_schema
     );
     FOR v_relation IN
@@ -730,6 +793,7 @@ $fleet_maintain$, v_schema);
     EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) FROM PUBLIC', v_schema);
     EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_job_attempt_generation() FROM PUBLIC, cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_process_generation_range() FROM PUBLIC, cp_server_runtime', v_schema);
+    EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_runner_session_generation() FROM PUBLIC, cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %1$I.cp_fleet_poll(BYTEA, BYTEA, JSONB, INTEGER, INTEGER, BIGINT) TO cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) TO cp_server_runtime', v_schema);
     EXECUTE 'RESET ROLE';
