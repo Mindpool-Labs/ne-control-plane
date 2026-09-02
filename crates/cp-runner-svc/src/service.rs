@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use ne_protocol::fleet::FleetPollResponse;
 
@@ -66,6 +66,8 @@ pub struct FleetStoreSettings {
     pub receipt_retention_seconds: i64,
     /// Retention for attempt records.
     pub attempt_retention_seconds: i64,
+    /// Capacity age threshold derived during server configuration.
+    pub stale_capacity_after_seconds: i32,
 }
 
 impl FleetStoreSettings {
@@ -84,6 +86,7 @@ impl FleetStoreSettings {
             || u64::from(self.lease_duration_ms) < minimum_lease
             || self.receipt_retention_seconds < MIN_RECEIPT_RETENTION_SECONDS
             || self.attempt_retention_seconds < self.receipt_retention_seconds
+            || self.stale_capacity_after_seconds <= 0
         {
             return Err(FleetServiceError::InvalidSettings);
         }
@@ -108,11 +111,12 @@ impl FleetStoreSettings {
     ///
     /// # Errors
     ///
-    /// Returns [`FleetServiceError::InvalidSettings`] if the lease duration
-    /// cannot be represented by PostgreSQL's bounded stale-capacity column.
+    /// Returns the validated configuration-derived stale-capacity threshold.
     pub fn stale_capacity_after_seconds(self) -> Result<i32, FleetServiceError> {
-        i32::try_from(self.lease_duration_seconds()?)
-            .map_err(|_| FleetServiceError::InvalidSettings)
+        if self.stale_capacity_after_seconds <= 0 {
+            return Err(FleetServiceError::InvalidSettings);
+        }
+        Ok(self.stale_capacity_after_seconds)
     }
 
     fn lease_duration_seconds(self) -> Result<i64, FleetServiceError> {
@@ -153,9 +157,88 @@ pub struct MaintenanceResult {
 #[derive(Clone, PartialEq, Eq)]
 pub enum FleetStoreOutcome {
     /// The store accepted a new request or returned its exact receipt.
-    Accepted(FleetPollResponse),
+    Accepted(FleetPollSuccess),
     /// The store refused the request with a typed, stable outcome.
     Rejected(FleetStoreRejection),
+}
+
+/// Bounded authoritative effects produced only by a fresh committed poll.
+///
+/// These values are private process metadata. They are neither protocol
+/// response fields nor receipt contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FleetPollEffects {
+    expired_leases: u8,
+}
+
+impl FleetPollEffects {
+    /// Construct effects from the bounded recovery loop count.
+    #[must_use]
+    pub const fn with_expired_leases(expired_leases: u8) -> Self {
+        Self { expired_leases }
+    }
+
+    /// Return the number of leases actually transitioned to expired.
+    #[must_use]
+    pub const fn expired_leases(self) -> u8 {
+        self.expired_leases
+    }
+}
+
+/// One accepted protocol response plus private authoritative effects.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FleetPollSuccess {
+    response: FleetPollResponse,
+    effects: FleetPollEffects,
+}
+
+impl std::fmt::Debug for FleetPollSuccess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FleetPollSuccess(<redacted>)")
+    }
+}
+
+impl serde::Serialize for FleetPollSuccess {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.response.serialize(serializer)
+    }
+}
+
+impl FleetPollSuccess {
+    /// Construct a success with no private effects, for receipts and fakes.
+    #[must_use]
+    pub const fn new(response: FleetPollResponse) -> Self {
+        Self {
+            response,
+            effects: FleetPollEffects::with_expired_leases(0),
+        }
+    }
+
+    /// Attach bounded effects to a fresh committed response.
+    #[must_use]
+    pub const fn with_effects(response: FleetPollResponse, effects: FleetPollEffects) -> Self {
+        Self { response, effects }
+    }
+
+    /// Return private authoritative effects.
+    #[must_use]
+    pub const fn effects(&self) -> FleetPollEffects {
+        self.effects
+    }
+
+    /// Consume the private wrapper and retain only the protocol response.
+    #[must_use]
+    pub fn into_response(self) -> FleetPollResponse {
+        self.response
+    }
+}
+
+impl Deref for FleetPollSuccess {
+    type Target = FleetPollResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.response
+    }
 }
 
 impl std::fmt::Debug for FleetStoreOutcome {
@@ -246,7 +329,7 @@ impl FleetService {
         &self,
         principal: FleetPrincipal,
         request: &ValidatedFleetPoll,
-    ) -> Result<FleetPollResponse, FleetServiceError> {
+    ) -> Result<FleetPollSuccess, FleetServiceError> {
         match self
             .store
             .poll(principal, request)
@@ -327,7 +410,9 @@ mod tests {
     async fn service_passes_the_certificate_principal_separately_from_the_body() {
         let principal = FleetPrincipal::from_certificate_sha256([0xabu8; 32]);
         let store = Arc::new(FakeStore {
-            reply: FleetStoreOutcome::Accepted(response(FleetReplayStatus::Fresh)),
+            reply: FleetStoreOutcome::Accepted(FleetPollSuccess::new(response(
+                FleetReplayStatus::Fresh,
+            ))),
             principal: Mutex::new(None),
         });
         let service = FleetService::new(store.clone());
@@ -339,6 +424,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn service_preserves_private_fresh_expiry_effects() {
+        let service = FleetService::new(Arc::new(FakeStore {
+            reply: FleetStoreOutcome::Accepted(FleetPollSuccess::with_effects(
+                response(FleetReplayStatus::Fresh),
+                FleetPollEffects::with_expired_leases(7),
+            )),
+            principal: Mutex::new(None),
+        }));
+
+        let success = service
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+                &request(),
+            )
+            .await
+            .expect("fresh success");
+        assert_eq!(success.effects().expired_leases(), 7);
+    }
+
+    #[tokio::test]
     async fn service_preserves_each_successful_replay_classification() {
         for replay_status in [
             FleetReplayStatus::Fresh,
@@ -347,7 +452,7 @@ mod tests {
             FleetReplayStatus::SuspendedAcknowledgement,
         ] {
             let service = FleetService::new(Arc::new(FakeStore {
-                reply: FleetStoreOutcome::Accepted(response(replay_status)),
+                reply: FleetStoreOutcome::Accepted(FleetPollSuccess::new(response(replay_status))),
                 principal: Mutex::new(None),
             }));
             assert_eq!(
@@ -448,10 +553,11 @@ mod tests {
             lease_duration_ms: 15_000,
             receipt_retention_seconds: 600,
             attempt_retention_seconds: 900,
+            stale_capacity_after_seconds: 30,
         };
         assert_eq!(settings.validate(), Ok(settings));
         assert_eq!(settings.session_retention_seconds(), Ok(915));
-        assert_eq!(settings.stale_capacity_after_seconds(), Ok(15));
+        assert_eq!(settings.stale_capacity_after_seconds(), Ok(30));
 
         for invalid in [
             FleetStoreSettings {
@@ -480,6 +586,7 @@ mod tests {
             lease_duration_ms: 15_000,
             receipt_retention_seconds: 600,
             attempt_retention_seconds: 900,
+            stale_capacity_after_seconds: 30,
         };
 
         assert_eq!(settings.validate(), Ok(settings));

@@ -294,42 +294,46 @@ async fn preprovisioned_no_createrole_member_migrates_without_leaving_owner_sche
         .await
         .expect("connect non-CREATEROLE migration member");
     let store = PostgresAuthorizationStore::new(member_pool.clone());
-    store
-        .migrate()
-        .await
-        .expect("preprovisioned member migrates without CREATEROLE");
-    let has_create: bool = sqlx::query_scalar(
-        "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', $1, 'CREATE')",
-    )
-    .bind(&schema)
-    .fetch_one(&member_pool)
-    .await
-    .expect("inspect post-migration owner privilege");
-    assert!(!has_create, "owner CREATE must be revoked after transfer");
     let probe_url = format!(
         "postgresql://{probe_role}:local_test_only_owner_probe@{host_and_path}{separator}options%5Bsearch_path%5D={schema}"
     );
-    let probe_pool = PgPool::connect(&probe_url)
+    let test_result: Result<(), String> = async {
+        store.migrate().await.map_err(|error| {
+            format!("preprovisioned member migrates without CREATEROLE: {error}")
+        })?;
+        let has_create: bool = sqlx::query_scalar(
+            "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', $1, 'CREATE')",
+        )
+        .bind(&schema)
+        .fetch_one(&member_pool)
         .await
-        .expect("connect unprivileged owner probe");
-    sqlx::query("SET ROLE cp_control_plane_owner")
+        .map_err(|error| format!("inspect post-migration owner privilege: {error}"))?;
+        if has_create {
+            return Err("owner CREATE must be revoked after transfer".to_owned());
+        }
+        let probe_pool = PgPool::connect(&probe_url)
+            .await
+            .map_err(|error| format!("connect unprivileged owner probe: {error}"))?;
+        sqlx::query("SET ROLE cp_control_plane_owner")
+            .execute(&probe_pool)
+            .await
+            .map_err(|error| format!("member can assume documented owner role: {error}"))?;
+        let create_result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE \"{schema}\".owner_must_not_create (id INTEGER)"
+        )))
         .execute(&probe_pool)
-        .await
-        .expect("member can assume documented owner role");
-    let create_result = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TABLE \"{schema}\".owner_must_not_create (id INTEGER)"
-    )))
-    .execute(&probe_pool)
+        .await;
+        if create_result.is_ok() {
+            return Err("owner role must not retain application-schema CREATE".to_owned());
+        }
+        sqlx::query("RESET ROLE")
+            .execute(&probe_pool)
+            .await
+            .map_err(|error| format!("reset owner role after negative probe: {error}"))?;
+        probe_pool.close().await;
+        Ok(())
+    }
     .await;
-    assert!(
-        create_result.is_err(),
-        "owner role must not retain application-schema CREATE"
-    );
-    sqlx::query("RESET ROLE")
-        .execute(&probe_pool)
-        .await
-        .expect("reset owner role after negative probe");
-    probe_pool.close().await;
     member_pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA \"{schema}\" CASCADE"
@@ -343,6 +347,7 @@ async fn preprovisioned_no_createrole_member_migrates_without_leaving_owner_sche
             .await
             .expect("remove migration probe role");
     }
+    test_result.expect("preprovisioned member migration and owner privilege probe");
 }
 
 struct SnapshotRaceDatabase {
@@ -1059,6 +1064,40 @@ async fn only_an_active_tenant_runner_and_certificate_resolve() {
         store.resolve_active_runner(&principal, 13).await,
         Err(AuthorizationError::RunnerNotAuthorized)
     );
+}
+
+/// Draining stops new authorization while retaining the existing lifecycle
+/// state machine: an operator may resume, suspend, or revoke a drain, but a
+/// revoked runner remains terminal.
+#[tokio::test]
+async fn runner_drain_transition_matrix_is_bounded_and_terminal() {
+    let store = migrated_store().await;
+    let tenant = TenantId::new("tenant-drain").unwrap();
+    let runner = RunnerId::new("runner-drain").unwrap();
+    store.create_tenant(&tenant, NOW).await.unwrap();
+    store.create_runner(&tenant, &runner, NOW).await.unwrap();
+
+    store.drain_runner(&runner, NOW + 1).await.unwrap();
+    store.drain_runner(&runner, NOW + 2).await.unwrap();
+    store.activate_runner(&runner, NOW + 3).await.unwrap();
+    store.drain_runner(&runner, NOW + 4).await.unwrap();
+    store.suspend_runner(&runner, NOW + 5).await.unwrap();
+    assert_eq!(
+        store.drain_runner(&runner, NOW + 5).await,
+        Err(AuthorizationError::RunnerNotAuthorized)
+    );
+    store.activate_runner(&runner, NOW + 6).await.unwrap();
+    store.drain_runner(&runner, NOW + 7).await.unwrap();
+    store.revoke_runner(&runner, NOW + 8).await.unwrap();
+
+    for result in [
+        store.drain_runner(&runner, NOW + 9).await,
+        store.activate_runner(&runner, NOW + 9).await,
+        store.suspend_runner(&runner, NOW + 9).await,
+    ] {
+        assert_eq!(result, Err(AuthorizationError::RunnerNotAuthorized));
+    }
+    store.revoke_runner(&runner, NOW + 9).await.unwrap();
 }
 
 /// Detects non-idempotent exact administrative enrollment and bad grant TTLs.

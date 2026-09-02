@@ -1,10 +1,10 @@
 //! PostgreSQL implementation of the private fleet-poll store port.
 
 use cp_runner_svc::{
-    FleetPollStore, FleetPrincipal, FleetStoreError, FleetStoreOutcome, FleetStoreRejection,
-    FleetStoreSettings, MaintenanceLimits, MaintenanceResult, ValidatedFleetPoll,
+    FleetPollEffects, FleetPollStore, FleetPollSuccess, FleetPrincipal, FleetStoreError,
+    FleetStoreOutcome, FleetStoreRejection, FleetStoreSettings, MaintenanceLimits,
+    MaintenanceResult, ValidatedFleetPoll,
 };
-use ne_protocol::fleet::FleetPollResponse;
 use serde_json::{Map, Value};
 use sqlx::{PgPool, types::Json};
 
@@ -138,9 +138,29 @@ fn parse_poll_outcome(
 }
 
 fn parse_accepted_response(
-    object: Map<String, Value>,
-) -> Result<FleetPollResponse, FleetStoreError> {
-    serde_json::from_value(Value::Object(object)).map_err(|_| FleetStoreError::Internal)
+    mut object: Map<String, Value>,
+) -> Result<FleetPollSuccess, FleetStoreError> {
+    let is_fresh = object
+        .get("replay_status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status == "fresh");
+    let expired_leases = match (is_fresh, object.remove("_expired_leases")) {
+        (true, Some(value)) => u8::try_from(
+            value
+                .as_u64()
+                .filter(|count| *count <= 32)
+                .ok_or(FleetStoreError::Internal)?,
+        )
+        .map_err(|_| FleetStoreError::Internal)?,
+        (false, None) => 0,
+        _ => return Err(FleetStoreError::Internal),
+    };
+    let response =
+        serde_json::from_value(Value::Object(object)).map_err(|_| FleetStoreError::Internal)?;
+    Ok(FleetPollSuccess::with_effects(
+        response,
+        FleetPollEffects::with_expired_leases(expired_leases),
+    ))
 }
 
 fn parse_maintenance_result(result: Value) -> Result<MaintenanceResult, FleetStoreError> {
@@ -170,7 +190,10 @@ fn required_u32(object: &Map<String, Value>, key: &str) -> Result<u32, FleetStor
 
 #[cfg(test)]
 mod tests {
-    use super::{FleetStoreError, database_failure};
+    #![allow(clippy::expect_used)]
+
+    use super::{FleetStoreError, FleetStoreOutcome, database_failure, parse_poll_outcome};
+    use serde_json::json;
 
     /// This catches classifying an I/O failure after the authoritative poll
     /// call as retryable availability even though its commit state is unknown.
@@ -179,5 +202,95 @@ mod tests {
         let error = sqlx::Error::Io(std::io::Error::other("connection lost after query"));
 
         assert_eq!(database_failure(error), FleetStoreError::Internal);
+    }
+
+    #[test]
+    fn malformed_private_expiry_effect_is_an_internal_store_fault() {
+        let result = json!({
+            "status": "accepted",
+            "_expired_leases": "not-a-count",
+            "protocol_version": 1,
+            "session": {
+                "session_id": "550e8400-e29b-41d4-a716-446655440002",
+                "generation": 1
+            },
+            "request_id": "550e8400-e29b-41d4-a716-446655440001",
+            "accepted_sequence": 1,
+            "server_time_unix_ms": 1_700_000_010_000_i64,
+            "poll_after_ms": 5_000,
+            "replay_status": "fresh",
+            "leases": []
+        });
+
+        assert_eq!(
+            parse_poll_outcome(result, 5_000),
+            Err(FleetStoreError::Internal)
+        );
+    }
+
+    #[test]
+    fn private_expiry_effect_is_bounded_fresh_only_and_not_protocol_json() {
+        for (replay_status, private_count, expected) in [
+            ("fresh", Some(0_u64), 0_u8),
+            ("fresh", Some(7_u64), 7_u8),
+            ("replayed", None, 0_u8),
+        ] {
+            let mut result = json!({
+                "status": "accepted",
+                "protocol_version": 1,
+                "session": {
+                    "session_id": "550e8400-e29b-41d4-a716-446655440002",
+                    "generation": 1
+                },
+                "request_id": "550e8400-e29b-41d4-a716-446655440001",
+                "accepted_sequence": 1,
+                "server_time_unix_ms": 1_700_000_010_000_i64,
+                "poll_after_ms": 5_000,
+                "replay_status": replay_status,
+                "leases": []
+            });
+            if let Some(private_count) = private_count {
+                result
+                    .as_object_mut()
+                    .expect("test response is an object")
+                    .insert("_expired_leases".to_owned(), json!(private_count));
+            }
+            let FleetStoreOutcome::Accepted(success) =
+                parse_poll_outcome(result, 5_000).expect("private result parses")
+            else {
+                unreachable!("fixture is accepted")
+            };
+            assert_eq!(success.effects().expired_leases(), expected);
+            assert!(
+                serde_json::to_value(success)
+                    .expect("protocol serialization succeeds")
+                    .get("_expired_leases")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_private_expiry_effect_is_an_internal_store_fault() {
+        let result = json!({
+            "status": "accepted",
+            "_expired_leases": 33,
+            "protocol_version": 1,
+            "session": {
+                "session_id": "550e8400-e29b-41d4-a716-446655440002",
+                "generation": 1
+            },
+            "request_id": "550e8400-e29b-41d4-a716-446655440001",
+            "accepted_sequence": 1,
+            "server_time_unix_ms": 1_700_000_010_000_i64,
+            "poll_after_ms": 5_000,
+            "replay_status": "fresh",
+            "leases": []
+        });
+
+        assert_eq!(
+            parse_poll_outcome(result, 5_000),
+            Err(FleetStoreError::Internal)
+        );
     }
 }

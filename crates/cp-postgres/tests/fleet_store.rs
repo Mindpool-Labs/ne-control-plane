@@ -45,6 +45,7 @@ fn settings() -> FleetStoreSettings {
         lease_duration_ms: 15_000,
         receipt_retention_seconds: 600,
         attempt_retention_seconds: 900,
+        stale_capacity_after_seconds: 30,
     }
 }
 
@@ -375,7 +376,7 @@ async fn adapter_session_retry_and_gap_contracts_are_durable() {
     };
     assert_eq!(first_response.session.generation, 1);
     assert_eq!(first_response.accepted_sequence, 1);
-    let session_id = serde_json::to_value(first_response.session)
+    let session_id = serde_json::to_value(first_response.session.clone())
         .expect("serialize database-authored session")["session_id"]
         .as_str()
         .expect("session contains canonical identifier")
@@ -2769,7 +2770,7 @@ async fn adapter_takeover_time_is_captured_after_the_current_session_lock() {
         unreachable!("initial session opens")
     };
     let first_session_id = response_identifier(
-        serde_json::to_value(first.session).expect("serialize initial session"),
+        serde_json::to_value(first.session.clone()).expect("serialize initial session"),
         "session_id",
     );
     let mut holder = PgConnection::connect(&test_database_url())
@@ -2951,7 +2952,7 @@ async fn adapter_lease_operation_time_is_captured_after_the_attempt_lock() {
         unreachable!("fixture poll is accepted")
     };
     let session_id = response_identifier(
-        serde_json::to_value(first.session).expect("serialize fixture session"),
+        serde_json::to_value(first.session.clone()).expect("serialize fixture session"),
         "session_id",
     );
     let lease_id = response_identifier(
@@ -3049,7 +3050,7 @@ async fn adapter_expiry_recovery_time_is_captured_after_the_recovery_lock() {
         unreachable!("fixture poll is accepted")
     };
     let session_id = response_identifier(
-        serde_json::to_value(first.session).expect("serialize recovery session"),
+        serde_json::to_value(first.session.clone()).expect("serialize recovery session"),
         "session_id",
     );
     let lease_id = response_identifier(
@@ -3160,7 +3161,7 @@ async fn adapter_tenant_recovery_reclaims_revoked_runner_lease_then_fences_old_r
         unreachable!("runner-a receives the fixture lease")
     };
     let session_a = response_identifier(
-        serde_json::to_value(first.session).expect("serialize runner-a session"),
+        serde_json::to_value(first.session.clone()).expect("serialize runner-a session"),
         "session_id",
     );
     let lease_a = response_identifier(
@@ -3209,7 +3210,7 @@ async fn adapter_tenant_recovery_reclaims_revoked_runner_lease_then_fences_old_r
         "runner-b reclaims only the expired generation once",
     );
     let session_b = response_identifier(
-        serde_json::to_value(recovered.session).expect("serialize runner-b session"),
+        serde_json::to_value(recovered.session.clone()).expect("serialize runner-b session"),
         "session_id",
     );
     let FleetStoreOutcome::Accepted(second) = store
@@ -4033,7 +4034,7 @@ async fn poll_binds_only_validated_authority_values_in_one_database_call() {
         "session":{"session_id":"550e8400-e29b-41d4-a716-446655440002", "generation":1},
         "request_id":"550e8400-e29b-41d4-a716-446655440001", "accepted_sequence":1,
         "server_time_unix_ms":1_700_000_000_000i64, "poll_after_ms":5000,
-        "replay_status":"fresh", "leases":[]
+        "replay_status":"fresh", "leases":[], "_expired_leases":0
     }))
     .await;
     let principal = FleetPrincipal::from_certificate_sha256([0xabu8; 32]);

@@ -71,6 +71,18 @@ pub async fn run(config: AdminConfig) -> Result<()> {
                     bind_attestation(&store, arguments, now).await
                 }
             },
+            RunnerAction::Drain {
+                tenant_id,
+                runner_id,
+            } => reported_runner(
+                store
+                    .drain_runner(&runner(&runner_id)?, now)
+                    .await
+                    .map_err(store_error),
+                &tenant_id,
+                &runner_id,
+                "drain",
+            ),
             RunnerAction::Suspend { runner_id } => reported(
                 store
                     .suspend_runner(&runner(&runner_id)?, now)
@@ -281,6 +293,25 @@ fn reported(result: Result<()>, identifier: &str, state: &str) -> Result<()> {
 
 fn stable_success_output(identifier: &str, state: &str) -> String {
     format!("{identifier} {state}")
+}
+
+fn stable_runner_success_output(tenant_id: &str, runner_id: &str, action: &str) -> String {
+    format!("tenant={tenant_id} runner={runner_id} action={action}")
+}
+
+#[allow(clippy::print_stdout)] // The local administrative CLI must report its stable outcome.
+fn reported_runner(
+    result: Result<()>,
+    tenant_id: &str,
+    runner_id: &str,
+    action: &str,
+) -> Result<()> {
+    result?;
+    println!(
+        "{}",
+        stable_runner_success_output(tenant_id, runner_id, action)
+    );
+    Ok(())
 }
 
 fn certificate_success_identifier(fingerprint: &CertificateFingerprint) -> String {
@@ -1091,6 +1122,16 @@ mod tests {
         assert!(!output.contains("fingerprint"));
         assert!(!output.contains("nonce"));
         assert!(!output.contains("token"));
+
+        let drain =
+            super::stable_runner_success_output("tenant-example", "runner-example", "drain");
+        assert_eq!(
+            drain,
+            "tenant=tenant-example runner=runner-example action=drain"
+        );
+        for forbidden in ["certificate", "postgres", "database", "pem"] {
+            assert!(!drain.contains(forbidden), "{drain}");
+        }
     }
 
     #[test]

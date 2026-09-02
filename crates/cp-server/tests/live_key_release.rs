@@ -889,7 +889,7 @@ impl RunningServer {
                 .id()
                 .ok_or_else(|| anyhow!("read cp-server process identifier failed"))?,
         )?;
-        let readiness = format!("http://127.0.0.1:{probe_port}/readyz");
+        let readiness = format!("http://127.0.0.1:{probe_port}/readyz/fleet");
         if let Err(error) = wait_for_ready(&readiness).await {
             let exited = child.try_wait()?.is_some();
             if exited {
@@ -1029,7 +1029,7 @@ impl RunningServer {
         if !status.success() {
             bail!("start cp-server image failed")
         }
-        let readiness = format!("http://127.0.0.1:{probe_port}/readyz");
+        let readiness = format!("http://127.0.0.1:{probe_port}/readyz/fleet");
         if let Err(error) = wait_for_ready(&readiness).await {
             let logs = Command::new("docker")
                 .args(["logs", &container_name])

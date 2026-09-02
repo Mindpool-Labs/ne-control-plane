@@ -58,8 +58,10 @@ BEGIN
     IF EXISTS (
         SELECT 1
         FROM pg_catalog.pg_auth_members membership
+        -- A capability role must not inherit from any parent role. Child
+        -- migration and serving logins inherit the capability roles and are
+        -- the documented 0003 topology.
         WHERE membership.member IN (v_runtime_role_oid, v_owner_role_oid)
-           OR membership.roleid IN (v_runtime_role_oid, v_owner_role_oid)
     ) THEN
         RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
     END IF;
@@ -548,6 +550,8 @@ DECLARE
     v_operation_lease_id UUID;
     v_operation_generation INTEGER;
     v_expired RECORD;
+    v_expired_leases INTEGER := 0;
+    v_expired_rows INTEGER;
     v_lease_id UUID;
     v_attempt_generation INTEGER;
     v_lease_interval INTERVAL;
@@ -1039,11 +1043,16 @@ BEGIN
     LOOP
         UPDATE %1$I.job_attempts SET state = 'expired', closed_at = v_now
         WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id
-          AND attempt_generation = v_expired.attempt_generation;
-        UPDATE %1$I.jobs SET
-            state = CASE WHEN v_expired.attempt_generation >= v_expired.max_attempts THEN 'dead_letter' ELSE 'ready' END,
-            closed_at = CASE WHEN v_expired.attempt_generation >= v_expired.max_attempts THEN v_now ELSE NULL END
-        WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id AND state = 'leased';
+          AND attempt_generation = v_expired.attempt_generation
+          AND state = 'leased';
+        GET DIAGNOSTICS v_expired_rows = ROW_COUNT;
+        v_expired_leases := v_expired_leases + v_expired_rows;
+        IF v_expired_rows = 1 THEN
+            UPDATE %1$I.jobs SET
+                state = CASE WHEN v_expired.attempt_generation >= v_expired.max_attempts THEN 'dead_letter' ELSE 'ready' END,
+                closed_at = CASE WHEN v_expired.attempt_generation >= v_expired.max_attempts THEN v_now ELSE NULL END
+            WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id AND state = 'leased';
+        END IF;
     END LOOP;
 
     -- Only pre-time retained candidate identities are eligible for assignment.
@@ -1115,7 +1124,7 @@ BEGIN
         v_tenant_id, v_runner_id, v_process_id, v_request_id, v_sequence,
         p_request_sha256, v_result, v_now, v_now + pg_catalog.make_interval(secs => p_receipt_retention_seconds)
     );
-    RETURN v_result;
+    RETURN v_result || pg_catalog.jsonb_build_object('_expired_leases', v_expired_leases);
 END
 $body$
 $fleet_poll$, v_schema);

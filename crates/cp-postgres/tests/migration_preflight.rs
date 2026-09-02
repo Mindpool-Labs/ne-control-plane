@@ -432,9 +432,9 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
         .expect("read test database name");
 
     create_capability_roles(&pool).await;
-    raw(&pool, format!("CREATE ROLE \"{probe}\" NOLOGIN"))
+    raw(&pool, format!("CREATE ROLE \"{probe}\" NOLOGIN SUPERUSER"))
         .await
-        .expect("create capability-baseline probe");
+        .expect("create privileged capability-baseline parent probe");
     let mut accepted_drift_cases = Vec::new();
 
     let cases = [
@@ -444,14 +444,14 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
             "ALTER ROLE cp_server_runtime NOLOGIN".to_owned(),
         ),
         (
-            "incoming_membership",
+            "runtime_capability_privileged_parent_membership",
             format!("GRANT \"{probe}\" TO cp_server_runtime"),
             format!("REVOKE \"{probe}\" FROM cp_server_runtime"),
         ),
         (
-            "outgoing_membership",
-            format!("GRANT cp_server_runtime TO \"{probe}\""),
-            format!("REVOKE cp_server_runtime FROM \"{probe}\""),
+            "owner_capability_privileged_parent_membership",
+            format!("GRANT \"{probe}\" TO cp_control_plane_owner"),
+            format!("REVOKE \"{probe}\" FROM cp_control_plane_owner"),
         ),
         (
             "database_privilege",
@@ -635,6 +635,46 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
         accepted_drift_cases.is_empty(),
         "0004 accepted post-0003 capability baseline drift: {accepted_drift_cases:?}"
     );
+}
+
+/// The documented login topology makes each login a child of its capability
+/// role.  That direction must remain compatible with the 0003 baseline.
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_permits_documented_capability_login_memberships() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean documented-membership cluster");
+    let migration_login = unique_name("cp_fleet_migration_login");
+    let serving_login = unique_name("cp_fleet_serving_login");
+    let schema = unique_name("cp_fleet_documented_membership");
+
+    create_capability_roles(&pool).await;
+    raw(
+        &pool,
+        format!(
+            "CREATE ROLE \"{migration_login}\" LOGIN NOINHERIT; \
+             CREATE ROLE \"{serving_login}\" LOGIN NOINHERIT; \
+             GRANT cp_control_plane_owner TO \"{migration_login}\"; \
+             GRANT cp_server_runtime TO \"{serving_login}\""
+        ),
+    )
+    .await
+    .expect("create documented capability-role login children");
+    create_schema_through_0003(&pool, &schema).await;
+
+    let migration_result = apply_0004_result(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
+    raw(
+        &pool,
+        format!("DROP ROLE \"{migration_login}\"; DROP ROLE \"{serving_login}\""),
+    )
+    .await
+    .expect("remove documented capability-role login children");
+    drop_capability_roles(&pool).await;
+
+    migration_result.expect("0004 must permit documented capability-role login membership");
 }
 
 /// Runs all capability-role collision cases in one clean cluster. It is

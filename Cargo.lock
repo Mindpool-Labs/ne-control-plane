@@ -466,6 +466,7 @@ name = "cp-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64",
  "clap",
@@ -473,6 +474,7 @@ dependencies = [
  "cp-attestation",
  "cp-kms",
  "cp-postgres",
+ "cp-runner-svc",
  "ed25519-dalek",
  "http-body-util",
  "hyper",

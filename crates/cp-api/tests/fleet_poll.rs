@@ -10,12 +10,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse as _;
 use cp_api::auth::{AuthMode, BearerToken, ClientPrincipal};
+use cp_api::fleet::FleetPollObservation;
 use cp_api::replay::InMemoryNonceStore;
 use cp_api::state::AppState;
 use cp_kms::SoftwareKmsBackend;
 use cp_runner_svc::{
-    FleetPollStore, FleetService, FleetStoreError, FleetStoreOutcome, FleetStoreRejection,
-    MaintenanceLimits, MaintenanceResult,
+    FleetPollEffects, FleetPollStore, FleetPollSuccess, FleetService, FleetStoreError,
+    FleetStoreOutcome, FleetStoreRejection, MaintenanceLimits, MaintenanceResult,
 };
 use http_body_util::BodyExt as _;
 use ne_protocol::fleet::{FleetPollResponse, FleetReplayStatus};
@@ -293,7 +294,9 @@ async fn development_identity_cannot_poll_the_fleet() {
     let app = app_with_store(
         Arc::new(LifecycleStore {
             active,
-            outcome: FleetStoreOutcome::Accepted(accepted_response(FleetReplayStatus::Fresh)),
+            outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::new(accepted_response(
+                FleetReplayStatus::Fresh,
+            ))),
         }),
         AuthMode::DevelopmentBearer(BearerToken::new(TOKEN.to_owned()).unwrap()),
     );
@@ -317,7 +320,9 @@ async fn retained_principal_observes_lifecycle_changes_on_its_next_poll() {
     let app = app_with_store(
         Arc::new(LifecycleStore {
             active: active.clone(),
-            outcome: FleetStoreOutcome::Accepted(accepted_response(FleetReplayStatus::Fresh)),
+            outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::new(accepted_response(
+                FleetReplayStatus::Fresh,
+            ))),
         }),
         AuthMode::MutualTls,
     )
@@ -446,7 +451,9 @@ async fn successful_replay_classes_cross_the_fleet_http_boundary_unchanged() {
         let app = app_with_store(
             Arc::new(LifecycleStore {
                 active: Arc::new(AtomicBool::new(true)),
-                outcome: FleetStoreOutcome::Accepted(accepted_response(replay_status)),
+                outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::new(accepted_response(
+                    replay_status,
+                ))),
             }),
             AuthMode::MutualTls,
         )
@@ -461,6 +468,54 @@ async fn successful_replay_classes_cross_the_fleet_http_boundary_unchanged() {
         );
         assert!(response["leases"].as_array().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn private_expiry_effect_never_reaches_the_fleet_protocol_body() {
+    let app = app_with_store(
+        Arc::new(LifecycleStore {
+            active: Arc::new(AtomicBool::new(true)),
+            outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::with_effects(
+                accepted_response(FleetReplayStatus::Fresh),
+                FleetPollEffects::with_expired_leases(7),
+            )),
+        }),
+        AuthMode::MutualTls,
+    )
+    .layer(Extension(ClientPrincipal::from_fingerprint([7; 32])));
+
+    let (status, response, _) = send(app, fleet_post(Body::from(valid_poll().to_string()))).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["replay_status"], "fresh");
+    assert!(response.get("_expired_leases").is_none());
+}
+
+#[tokio::test]
+async fn fresh_expiry_effect_reaches_only_the_private_observation() {
+    let app = app_with_store(
+        Arc::new(LifecycleStore {
+            active: Arc::new(AtomicBool::new(true)),
+            outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::with_effects(
+                accepted_response(FleetReplayStatus::Fresh),
+                FleetPollEffects::with_expired_leases(7),
+            )),
+        }),
+        AuthMode::MutualTls,
+    )
+    .layer(Extension(ClientPrincipal::from_fingerprint([7; 32])));
+
+    let response = app
+        .oneshot(fleet_post(Body::from(valid_poll().to_string())))
+        .await
+        .expect("fleet router is infallible");
+    let observation = response
+        .extensions()
+        .get::<FleetPollObservation>()
+        .copied()
+        .expect("fresh response has private observation");
+
+    assert_eq!(observation.operations().expired_leases(), 7);
 }
 
 /// This catches diagnostics being exposed by the unexpected-failure mapping.

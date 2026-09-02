@@ -324,10 +324,25 @@ impl PostgresAuthorizationStore {
     ) -> Result<(), AuthorizationError> {
         transition(
             &self.pool,
-            "UPDATE runners SET state = 'suspended', updated_at = $2 WHERE runner_id = $1 AND state = 'active'",
+            "UPDATE runners SET state = 'suspended', updated_at = $2 WHERE runner_id = $1 AND state IN ('active', 'draining')",
             runner.as_str(),
             now,
             "SELECT state = 'suspended' FROM runners WHERE runner_id = $1",
+        )
+        .await
+    }
+    /// Transition an active runner to draining without creating job intake.
+    pub async fn drain_runner(
+        &self,
+        runner: &RunnerId,
+        now: i64,
+    ) -> Result<(), AuthorizationError> {
+        transition(
+            &self.pool,
+            "UPDATE runners SET state = 'draining', updated_at = $2 WHERE runner_id = $1 AND state = 'active'",
+            runner.as_str(),
+            now,
+            "SELECT state = 'draining' FROM runners WHERE runner_id = $1",
         )
         .await
     }
@@ -339,7 +354,7 @@ impl PostgresAuthorizationStore {
     ) -> Result<(), AuthorizationError> {
         transition(
             &self.pool,
-            "UPDATE runners SET state = 'active', updated_at = $2 WHERE runner_id = $1 AND state = 'suspended'",
+            "UPDATE runners SET state = 'active', updated_at = $2 WHERE runner_id = $1 AND state IN ('suspended', 'draining')",
             runner.as_str(),
             now,
             "SELECT state = 'active' FROM runners WHERE runner_id = $1",
@@ -369,7 +384,7 @@ impl PostgresAuthorizationStore {
         lock_lifecycle_tenant_and_runner(&mut tx, &tenant, runner.as_str()).await?;
         let changed = sqlx::query(
             "UPDATE runners SET state = 'revoked', revoked_at = $2, updated_at = $2 WHERE runner_id = $1 \
-             AND state IN ('active', 'suspended')",
+             AND state IN ('active', 'draining', 'suspended')",
         )
         .bind(runner.as_str())
         .bind(now)

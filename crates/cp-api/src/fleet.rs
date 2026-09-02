@@ -7,13 +7,197 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cp_runner_svc::{FleetPrincipal, FleetServiceError, parse_poll_body};
 use ne_protocol::fleet::{
-    FLEET_PROTOCOL_V1, FleetErrorCode, FleetErrorResponse, FleetPollResponse, FleetProtocolRange,
+    FLEET_PROTOCOL_V1, FleetErrorCode, FleetErrorResponse, FleetProtocolRange, FleetReplayStatus,
 };
 
 use crate::auth::{ClientPrincipal, authenticate_request};
 use crate::state::AppState;
 
 const UNAVAILABLE_RETRY_AFTER_MS: u32 = 1_000;
+
+/// One stable, bounded observability classification for a fleet poll.
+///
+/// This is private to the control-plane process boundary. It contains no
+/// request, identity, certificate, or database data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FleetPollOutcome {
+    /// An authoritative fresh poll was accepted.
+    AcceptedFresh,
+    /// An existing accepted receipt was replayed.
+    RetriedReplayed,
+    /// A retained receipt was obsolete.
+    RetriedObsolete,
+    /// A suspended runner acknowledged its sanitized state.
+    AcceptedSuspended,
+    /// The raw request was malformed.
+    RejectedMalformed,
+    /// A known wire field failed validation.
+    RejectedValidation,
+    /// The fleet request exceeded its body limit.
+    RejectedSize,
+    /// No verified certificate principal was available.
+    RejectedAuthentication,
+    /// Runner lifecycle denied the poll.
+    RejectedLifecycle,
+    /// The runner must retry the same sequence.
+    RetriedSequenceGap,
+    /// The runner must retry after store-owned backoff.
+    RetriedRateLimit,
+    /// The protocol range has no common version.
+    RejectedProtocol,
+    /// A request ID has conflicting content.
+    RejectedConflict,
+    /// A newer session generation fenced the poll.
+    FencedSession,
+    /// The store result is internally unsafe to classify as committed.
+    FailedInternal,
+    /// The authoritative store is temporarily unavailable.
+    FailedUnavailable,
+}
+
+/// Stable static fields for one fleet observability event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetPollEvent {
+    /// Fixed fleet event name.
+    pub event_class: &'static str,
+    /// Stable outcome family.
+    pub class: &'static str,
+    /// Stable outcome detail.
+    pub detail: &'static str,
+}
+
+/// Bounded counts from one accepted fleet poll.
+///
+/// This carries only operation counts between private process layers; it never
+/// retains an operation identifier or a public request field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FleetPollOperations {
+    assigned: usize,
+    renewed: usize,
+    released: usize,
+    completed: usize,
+    expired_leases: u8,
+}
+
+impl FleetPollOperations {
+    /// Construct bounded operation counts for the private metrics boundary.
+    #[must_use]
+    pub const fn new(assigned: usize, renewed: usize, released: usize, completed: usize) -> Self {
+        Self {
+            assigned,
+            renewed,
+            released,
+            completed,
+            expired_leases: 0,
+        }
+    }
+
+    /// Return the four bounded counts without exposing any operation identity.
+    #[must_use]
+    pub const fn counts(self) -> (usize, usize, usize, usize) {
+        (self.assigned, self.renewed, self.released, self.completed)
+    }
+
+    /// Attach the bounded count of leases actually expired by fresh recovery.
+    #[must_use]
+    pub const fn with_expired_leases(mut self, expired_leases: u8) -> Self {
+        self.expired_leases = expired_leases;
+        self
+    }
+
+    /// Return the bounded fresh recovery count.
+    #[must_use]
+    pub const fn expired_leases(self) -> u8 {
+        self.expired_leases
+    }
+
+    /// Return whether this accepted poll contained no lease work.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.assigned == 0 && self.renewed == 0 && self.released == 0 && self.completed == 0
+    }
+}
+
+/// Typed outcome and bounded authoritative operation counts for one poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetPollObservation {
+    outcome: FleetPollOutcome,
+    operations: FleetPollOperations,
+}
+
+impl FleetPollObservation {
+    /// Construct an outcome with no authoritative operation effects.
+    #[must_use]
+    pub const fn new(outcome: FleetPollOutcome) -> Self {
+        Self {
+            outcome,
+            operations: FleetPollOperations::new(0, 0, 0, 0),
+        }
+    }
+
+    /// Construct an outcome with its bounded operation effects.
+    #[must_use]
+    pub const fn with_operations(
+        outcome: FleetPollOutcome,
+        operations: FleetPollOperations,
+    ) -> Self {
+        Self {
+            outcome,
+            operations,
+        }
+    }
+
+    /// Return the typed outcome only.
+    #[must_use]
+    pub const fn outcome(self) -> FleetPollOutcome {
+        self.outcome
+    }
+
+    /// Return bounded operation effects only.
+    #[must_use]
+    pub const fn operations(self) -> FleetPollOperations {
+        self.operations
+    }
+}
+
+impl FleetPollOutcome {
+    /// Return the one allowed structured event representation.
+    #[must_use]
+    pub const fn event(self) -> FleetPollEvent {
+        let (class, detail) = match self {
+            Self::AcceptedFresh => ("accepted", "fresh"),
+            Self::RetriedReplayed => ("retried", "replayed"),
+            Self::RetriedObsolete => ("retried", "obsolete"),
+            Self::AcceptedSuspended => ("accepted", "suspended"),
+            Self::RejectedMalformed => ("rejected", "malformed"),
+            Self::RejectedValidation => ("rejected", "validation"),
+            Self::RejectedSize => ("rejected", "size"),
+            Self::RejectedAuthentication => ("rejected", "authentication"),
+            Self::RejectedLifecycle => ("rejected", "lifecycle"),
+            Self::RetriedSequenceGap => ("retried", "sequence-gap"),
+            Self::RetriedRateLimit => ("retried", "rate-limit"),
+            Self::RejectedProtocol => ("rejected", "protocol"),
+            Self::RejectedConflict => ("rejected", "conflict"),
+            Self::FencedSession => ("fenced", "session"),
+            Self::FailedInternal => ("failed", "internal"),
+            Self::FailedUnavailable => ("failed", "unavailable"),
+        };
+        FleetPollEvent {
+            event_class: "fleet_poll",
+            class,
+            detail,
+        }
+    }
+
+    const fn from_replay_status(status: FleetReplayStatus) -> Self {
+        match status {
+            FleetReplayStatus::Fresh => Self::AcceptedFresh,
+            FleetReplayStatus::Replayed => Self::RetriedReplayed,
+            FleetReplayStatus::ReceiptObsolete => Self::RetriedObsolete,
+            FleetReplayStatus::SuspendedAcknowledgement => Self::AcceptedSuspended,
+        }
+    }
+}
 
 /// Stable fleet HTTP errors. This mapping is fleet-local because key release
 /// and fleet polling have different public protocols.
@@ -81,6 +265,7 @@ impl From<FleetServiceError> for FleetHttpError {
 
 impl IntoResponse for FleetHttpError {
     fn into_response(self) -> Response {
+        let outcome = self.outcome();
         let (status, error, retry_after_ms) = match self {
             Self::MalformedRequest => (
                 StatusCode::BAD_REQUEST,
@@ -177,6 +362,28 @@ impl IntoResponse for FleetHttpError {
             }
         }
         response
+            .extensions_mut()
+            .insert(FleetPollObservation::new(outcome));
+        response
+    }
+}
+
+impl FleetHttpError {
+    const fn outcome(self) -> FleetPollOutcome {
+        match self {
+            Self::MalformedRequest => FleetPollOutcome::RejectedMalformed,
+            Self::ValidationFailed => FleetPollOutcome::RejectedValidation,
+            Self::PayloadTooLarge => FleetPollOutcome::RejectedSize,
+            Self::Unauthenticated => FleetPollOutcome::RejectedAuthentication,
+            Self::LifecycleDenied => FleetPollOutcome::RejectedLifecycle,
+            Self::SequenceGap { .. } => FleetPollOutcome::RetriedSequenceGap,
+            Self::RateLimited { .. } => FleetPollOutcome::RetriedRateLimit,
+            Self::ProtocolConflict => FleetPollOutcome::RejectedProtocol,
+            Self::RequestConflict => FleetPollOutcome::RejectedConflict,
+            Self::SessionFenced => FleetPollOutcome::FencedSession,
+            Self::Internal => FleetPollOutcome::FailedInternal,
+            Self::Unavailable => FleetPollOutcome::FailedUnavailable,
+        }
     }
 }
 
@@ -187,7 +394,7 @@ pub async fn poll(
     principal: Option<Extension<ClientPrincipal>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<FleetPollResponse>, FleetHttpError> {
+) -> Result<Response, FleetHttpError> {
     let request = parse_poll_body(&body).map_err(FleetHttpError::from)?;
     let principal = authenticate_request(
         &state.auth,
@@ -197,12 +404,31 @@ pub async fn poll(
     .map_err(|_| FleetHttpError::Unauthenticated)?;
     let principal = FleetPrincipal::try_from_certificate_sha256(principal.certificate_sha256())
         .map_err(FleetHttpError::from)?;
-    let response = state
+    let success = state
         .fleet
         .poll(principal, &request)
         .await
         .map_err(FleetHttpError::from)?;
-    Ok(Json(response))
+    let expired_leases = success.effects().expired_leases();
+    let response = success.into_response();
+    let outcome = FleetPollOutcome::from_replay_status(response.replay_status);
+    let operations = if outcome == FleetPollOutcome::AcceptedFresh {
+        let request = request.request();
+        FleetPollOperations::new(
+            response.leases.len(),
+            request.renewals.len(),
+            request.releases.len(),
+            request.terminal_reports.len(),
+        )
+        .with_expired_leases(expired_leases)
+    } else {
+        FleetPollOperations::default()
+    };
+    let mut response = Json(response).into_response();
+    response
+        .extensions_mut()
+        .insert(FleetPollObservation::with_operations(outcome, operations));
+    Ok(response)
 }
 
 /// Rewrite only this route's body-limit response into the fleet protocol.
@@ -227,4 +453,102 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::response::IntoResponse as _;
+
+    use super::{FleetHttpError, FleetPollObservation, FleetPollOutcome, FleetReplayStatus};
+
+    /// This catches the server falling back to HTTP status after a typed fleet
+    /// rejection has already been classified at the route boundary.
+    #[test]
+    fn fleet_error_response_carries_its_typed_observability_outcome() {
+        let cases = [
+            (
+                FleetHttpError::MalformedRequest,
+                FleetPollOutcome::RejectedMalformed,
+            ),
+            (
+                FleetHttpError::ValidationFailed,
+                FleetPollOutcome::RejectedValidation,
+            ),
+            (
+                FleetHttpError::PayloadTooLarge,
+                FleetPollOutcome::RejectedSize,
+            ),
+            (
+                FleetHttpError::Unauthenticated,
+                FleetPollOutcome::RejectedAuthentication,
+            ),
+            (
+                FleetHttpError::LifecycleDenied,
+                FleetPollOutcome::RejectedLifecycle,
+            ),
+            (
+                FleetHttpError::SequenceGap {
+                    expected_sequence: 2,
+                    retry_after_ms: 5_000,
+                },
+                FleetPollOutcome::RetriedSequenceGap,
+            ),
+            (
+                FleetHttpError::RateLimited {
+                    retry_after_ms: 5_000,
+                },
+                FleetPollOutcome::RetriedRateLimit,
+            ),
+            (
+                FleetHttpError::ProtocolConflict,
+                FleetPollOutcome::RejectedProtocol,
+            ),
+            (
+                FleetHttpError::RequestConflict,
+                FleetPollOutcome::RejectedConflict,
+            ),
+            (
+                FleetHttpError::SessionFenced,
+                FleetPollOutcome::FencedSession,
+            ),
+            (FleetHttpError::Internal, FleetPollOutcome::FailedInternal),
+            (
+                FleetHttpError::Unavailable,
+                FleetPollOutcome::FailedUnavailable,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            let response = error.into_response();
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<FleetPollObservation>()
+                    .map(|observation| observation.outcome()),
+                Some(expected)
+            );
+        }
+    }
+
+    /// This pins every accepted replay state to its separate typed outcome.
+    #[test]
+    fn replay_statuses_keep_their_distinct_observability_outcomes() {
+        for (status, expected) in [
+            (FleetReplayStatus::Fresh, FleetPollOutcome::AcceptedFresh),
+            (
+                FleetReplayStatus::Replayed,
+                FleetPollOutcome::RetriedReplayed,
+            ),
+            (
+                FleetReplayStatus::ReceiptObsolete,
+                FleetPollOutcome::RetriedObsolete,
+            ),
+            (
+                FleetReplayStatus::SuspendedAcknowledgement,
+                FleetPollOutcome::AcceptedSuspended,
+            ),
+        ] {
+            assert_eq!(FleetPollOutcome::from_replay_status(status), expected);
+        }
+    }
 }

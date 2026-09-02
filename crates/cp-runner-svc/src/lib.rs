@@ -5,8 +5,9 @@ mod service;
 
 pub use canonical::{ValidatedFleetPoll, parse_poll_body};
 pub use service::{
-    FleetPollStore, FleetPrincipal, FleetService, FleetStoreError, FleetStoreOutcome,
-    FleetStoreRejection, FleetStoreSettings, MaintenanceLimits, MaintenanceResult,
+    FleetPollEffects, FleetPollStore, FleetPollSuccess, FleetPrincipal, FleetService,
+    FleetStoreError, FleetStoreOutcome, FleetStoreRejection, FleetStoreSettings, MaintenanceLimits,
+    MaintenanceResult,
 };
 
 /// A stable service-level fleet-poll error.

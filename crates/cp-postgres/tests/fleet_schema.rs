@@ -2266,9 +2266,34 @@ async fn poll_recovers_only_the_first_32_expired_attempts_in_stable_order() {
     )
     .await
     .unwrap();
-    let _: String = sqlx::query_scalar(sqlx::AssertSqlSafe(
-        "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('77',32),'hex'),'{\"protocol\":{\"min_version\":1,\"max_version\":1},\"process_instance_id\":\"00000000-0000-4000-8000-000000000031\",\"session\":{\"session_id\":\"00000000-0000-4000-8000-000000000032\",\"generation\":1},\"request_id\":\"00000000-0000-4000-8000-000000000033\",\"sequence\":2,\"capacity\":{\"revision\":1,\"configured_workspace_ceiling\":1,\"registered_workspaces\":0,\"resident_workspaces\":0,\"runnable_workspaces\":0,\"allocated_cpu_millicores\":0,\"allocated_memory_bytes\":0,\"warm_pool_reserved_slots\":0,\"profiles\":[\"standard\"],\"operations\":[\"create\"]},\"supported_contracts\":[],\"renewals\":[],\"releases\":[],\"terminal_reports\":[]}'::jsonb,5000,15000,600)::text".to_owned()
-    )).fetch_one(&pool).await.unwrap();
+    let poll_sql = "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('77',32),'hex'),'{\"protocol\":{\"min_version\":1,\"max_version\":1},\"process_instance_id\":\"00000000-0000-4000-8000-000000000031\",\"session\":{\"session_id\":\"00000000-0000-4000-8000-000000000032\",\"generation\":1},\"request_id\":\"00000000-0000-4000-8000-000000000033\",\"sequence\":2,\"capacity\":{\"revision\":1,\"configured_workspace_ceiling\":1,\"registered_workspaces\":0,\"resident_workspaces\":0,\"runnable_workspaces\":0,\"allocated_cpu_millicores\":0,\"allocated_memory_bytes\":0,\"warm_pool_reserved_slots\":0,\"profiles\":[\"standard\"],\"operations\":[\"create\"]},\"supported_contracts\":[],\"renewals\":[],\"releases\":[],\"terminal_reports\":[]}'::jsonb,5000,15000,600)::text".to_owned();
+    let first: String = sqlx::query_scalar(sqlx::AssertSqlSafe(poll_sql.clone()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["_expired_leases"], 32);
+    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    let receipt: serde_json::Value =
+        sqlx::query_scalar("SELECT result_core FROM runner_poll_receipts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut public_first = first.clone();
+    public_first
+        .as_object_mut()
+        .unwrap()
+        .remove("_expired_leases");
+    assert_eq!(public_first, receipt);
+    raw(&pool, "SET ROLE cp_server_runtime".to_owned())
+        .await
+        .unwrap();
+    let replay: String = sqlx::query_scalar(sqlx::AssertSqlSafe(poll_sql))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
+    assert!(replay.get("_expired_leases").is_none());
     raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
     let expired: i64 =
         sqlx::query_scalar("SELECT count(*)::BIGINT FROM job_attempts WHERE state = 'expired'")
