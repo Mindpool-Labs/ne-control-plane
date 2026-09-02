@@ -3364,6 +3364,114 @@ async fn adapter_concurrent_tenant_recovery_expires_one_stranded_attempt_once() 
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_foreign_recovery_samples_expiry_only_after_attempt_and_job_lock() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) \
+         VALUES ('runner-b','tenant-a','active',1,1,NULL); \
+         INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) \
+         VALUES (decode(repeat('bc',32),'hex'),'runner-b','tenant-a','active',1,NULL); \
+         SET ROLE cp_control_plane_owner; \
+         INSERT INTO jobs VALUES ('tenant-a','job-foreign-decision-time','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create foreign recovery decision-time fixture");
+    let FleetStoreOutcome::Accepted(first) = store
+        .poll(
+            FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+            &contract_poll_for_process(
+                "550e8400-e29b-41d4-a716-446655440281",
+                1,
+                "550e8400-e29b-41d4-a716-446655440282",
+                None,
+            ),
+        )
+        .await
+        .expect("runner-a leases a still-live generation")
+    else {
+        unreachable!("runner-a receives the live fixture lease")
+    };
+    let lease_a = response_identifier(
+        serde_json::to_value(&first.leases[0]).expect("serialize runner-a lease"),
+        "lease_id",
+    );
+    let mut holder = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect foreign attempt/job lock holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_control_plane_owner; \
+         SELECT 1 FROM job_attempts a JOIN jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id \
+         WHERE a.lease_id = '{lease_a}'::uuid FOR UPDATE OF a, j"
+    )))
+    .execute(&mut holder)
+    .await
+    .expect("hold runner-a attempt and job before its expiry boundary");
+    let recovery_store = store.clone();
+    let recovery = tokio::spawn(async move {
+        recovery_store
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xbcu8; 32]),
+                &contract_poll_for_process(
+                    "550e8400-e29b-41d4-a716-446655440283",
+                    1,
+                    "550e8400-e29b-41d4-a716-446655440284",
+                    None,
+                ),
+            )
+            .await
+    });
+    wait_for_fleet_poll_lock(&pool).await;
+    let boundary_ms: i64 = sqlx::query_scalar(
+        "UPDATE job_attempts SET lease_expires_at = clock_timestamp() \
+         WHERE lease_id = $1::uuid \
+         RETURNING floor(date_part('epoch', lease_expires_at) * 1000)::BIGINT",
+    )
+    .bind(&lease_a)
+    .fetch_one(&mut holder)
+    .await
+    .expect("cross the foreign lease expiry boundary while runner-b waits on both locks");
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut holder)
+        .await
+        .expect("release the foreign attempt/job lock barrier");
+    // The production mutation is cross-runner expiry recovery. A timestamp
+    // taken before the foreign attempt/job locks would leave this lease live.
+    let FleetStoreOutcome::Accepted(response) = recovery
+        .await
+        .expect("join delayed foreign recovery poll")
+        .expect("runner-b receives an authoritative recovery response")
+    else {
+        unreachable!("foreign recovery is an accepted acknowledgement")
+    };
+    assert!(
+        response.leases.is_empty(),
+        "recovered work was not preselected"
+    );
+    assert!(
+        response.server_time_unix_ms >= boundary_ms,
+        "public recovery time is captured after foreign attempt/job locks"
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT (SELECT state FROM jobs WHERE job_id = 'job-foreign-decision-time'), \
+                    (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-foreign-decision-time')",
+        )
+        .bind(&lease_a)
+        .fetch_one(&pool)
+        .await
+        .expect("read post-lock foreign recovery state"),
+        ("ready".to_owned(), "expired".to_owned(), 1),
+        "runner-b rechecks the retained foreign identity at post-lock server time",
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_binds_only_validated_authority_values_in_one_database_call() {
     let (pool, schema) = fake_function_pool(json!({
         "status":"accepted", "protocol_version":1,

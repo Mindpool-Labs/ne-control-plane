@@ -536,6 +536,8 @@ DECLARE
     v_result JSONB;
     v_candidate RECORD;
     v_candidate_job_ids TEXT[] := ARRAY[]::TEXT[];
+    v_recovery_job_ids TEXT[] := ARRAY[]::TEXT[];
+    v_recovery_leader BOOLEAN := false;
     v_report RECORD;
     v_attempt RECORD;
     v_report_job_id TEXT;
@@ -808,15 +810,23 @@ BEGIN
     LOOP
         v_candidate_job_ids := pg_catalog.array_append(v_candidate_job_ids, v_candidate.job_id);
     END LOOP;
-    FOR v_expired IN
-        SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
-        FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
-        WHERE a.tenant_id = v_tenant_id AND a.runner_id = v_runner_id AND a.state = 'leased'
-        ORDER BY a.tenant_id, a.job_id, a.attempt_generation
-        FOR UPDATE OF a, j
-    LOOP
-        NULL;
-    END LOOP;
+    -- One tenant-scoped recovery scanner retains the complete bounded lock set
+    -- before time is sampled. Concurrent pollers keep progressing through the
+    -- independent candidate path instead of waiting behind recovery locks.
+    v_recovery_leader := pg_catalog.pg_try_advisory_xact_lock(
+        pg_catalog.hashtextextended(v_tenant_id, 1313165891)
+    );
+    IF v_recovery_leader THEN
+        FOR v_expired IN
+            SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
+            FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+            WHERE a.tenant_id = v_tenant_id AND a.state = 'leased'
+            ORDER BY a.tenant_id, a.job_id, a.attempt_generation
+            FOR UPDATE OF a, j LIMIT 32
+        LOOP
+            v_recovery_job_ids := pg_catalog.array_append(v_recovery_job_ids, v_expired.job_id);
+        END LOOP;
+    END IF;
     v_now := pg_catalog.clock_timestamp();
 
     IF v_process_exists THEN
@@ -1006,10 +1016,11 @@ BEGIN
     FOR v_expired IN
         SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
         FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
-        WHERE a.tenant_id = v_tenant_id AND a.state = 'leased'
+        WHERE a.tenant_id = v_tenant_id AND a.job_id = ANY(v_recovery_job_ids)
+          AND a.state = 'leased'
           AND a.lease_expires_at <= v_now
         ORDER BY a.tenant_id, a.job_id, a.attempt_generation
-        FOR UPDATE OF a, j SKIP LOCKED LIMIT 32
+        FOR UPDATE OF a, j
     LOOP
         UPDATE %1$I.job_attempts SET state = 'expired', closed_at = v_now
         WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id
