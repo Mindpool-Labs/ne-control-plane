@@ -6,7 +6,7 @@ use std::env;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 
 static NEXT_VALUE: AtomicU64 = AtomicU64::new(0);
 const MIGRATION_0001: &str = include_str!("../migrations/0001_spent_attestation_nonces.sql");
@@ -36,10 +36,23 @@ async fn raw(pool: &PgPool, sql: String) -> Result<(), sqlx::Error> {
 }
 
 async fn migrated_pool() -> (PgPool, String) {
-    let pool = PgPool::connect(&test_database_url())
+    let schema = unique_schema();
+    let connection_schema = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let connection_schema = connection_schema.clone();
+            Box::pin(async move {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "RESET ROLE; SET search_path TO \"{connection_schema}\""
+                )))
+                .execute(connection)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(&test_database_url())
         .await
         .expect("connect fleet test database");
-    let schema = unique_schema();
     raw(
         &pool,
         format!(
@@ -137,8 +150,18 @@ async fn create_report_failure_fixture(pool: &PgPool, schema: &str) {
     .expect("create owner-only terminal-report failure fixture");
 }
 
-async fn durable_poll_state(pool: &PgPool) -> String {
-    sqlx::query_scalar(
+async fn durable_poll_state(pool: &PgPool, schema: &str) -> String {
+    let mut connection = pool
+        .acquire()
+        .await
+        .expect("acquire durable-state connection");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "RESET ROLE; SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut *connection)
+    .await
+    .expect("set isolated durable-state connection context");
+    let state = sqlx::query_scalar(
         "SELECT jsonb_build_object( \
              'processes', COALESCE((SELECT jsonb_agg(jsonb_build_object('runner_id', runner_id, 'process_instance_id', process_instance_id, 'first_session_generation', first_session_generation, 'last_session_generation', last_session_generation, 'closed_at', closed_at) ORDER BY runner_id, process_instance_id) FROM runner_process_instances), '[]'::jsonb), \
              'attempts', COALESCE((SELECT jsonb_agg(jsonb_build_object('job_id', job_id, 'runner_id', runner_id, 'session_id', session_id, 'lease_id', lease_id, 'attempt_generation', attempt_generation, 'state', state, 'closed_at', closed_at, 'terminal_result_code', terminal_result_code, 'cpu_milliseconds', cpu_milliseconds, 'output_bytes', output_bytes) ORDER BY job_id) FROM job_attempts), '[]'::jsonb), \
@@ -148,25 +171,22 @@ async fn durable_poll_state(pool: &PgPool) -> String {
              'capacity', COALESCE((SELECT jsonb_agg(jsonb_build_object('runner_id', runner_id, 'session_id', session_id, 'revision', revision, 'accepted_at', accepted_at, 'profiles', profiles, 'operations', operations) ORDER BY runner_id) FROM runner_capacity_current), '[]'::jsonb) \
          )::TEXT",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *connection)
     .await
-    .expect("snapshot durable poll state")
+    .expect("snapshot durable poll state");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "RESET ROLE; SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut *connection)
+    .await
+    .expect("reset durable-state connection context");
+    state
 }
 
 async fn runtime_poll_error(pool: &PgPool, schema: &str, sql: String) -> String {
-    raw(
-        pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
-    .await
-    .expect("set production runtime role");
-    let error = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-        .fetch_one(pool)
+    let error = runtime_poll(pool, schema, sql)
         .await
         .expect_err("poll with a later invalid report must fail atomically");
-    raw(pool, "RESET ROLE".to_owned())
-        .await
-        .expect("reset production runtime role");
     error.to_string()
 }
 
@@ -278,18 +298,20 @@ async fn create_lease_operation_fixture(pool: &PgPool, schema: &str) {
 }
 
 async fn runtime_poll(pool: &PgPool, schema: &str, sql: String) -> Result<String, sqlx::Error> {
-    raw(
-        pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
-    .await
-    .expect("set production runtime role");
+    let mut connection = pool.acquire().await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "RESET ROLE; SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut *connection)
+    .await?;
     let result = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
-        .fetch_one(pool)
+        .fetch_one(&mut *connection)
         .await;
-    raw(pool, "RESET ROLE".to_owned())
-        .await
-        .expect("reset production runtime role");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "RESET ROLE; SET search_path TO \"{schema}\""
+    )))
+    .execute(&mut *connection)
+    .await?;
     result
 }
 
@@ -695,10 +717,10 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
     .unwrap();
 
     for call in [
-        "SELECT cp_fleet_maintain(NULL,1,600,1)::text",
-        "SELECT cp_fleet_maintain(1,NULL,600,1)::text",
-        "SELECT cp_fleet_maintain(1,1,NULL,1)::text",
-        "SELECT cp_fleet_maintain(1,1,600,NULL)::text",
+        "SELECT cp_fleet_maintain(NULL::INTEGER,1,600,1)::text",
+        "SELECT cp_fleet_maintain(1,NULL::INTEGER,600,1)::text",
+        "SELECT cp_fleet_maintain(1,1,NULL::BIGINT,1)::text",
+        "SELECT cp_fleet_maintain(1,1,600,NULL::INTEGER)::text",
         "SELECT cp_fleet_maintain(0,1,600,1)::text",
         "SELECT cp_fleet_maintain(10001,1,600,1)::text",
         "SELECT cp_fleet_maintain(1,1,31536001,1)::text",
@@ -1095,6 +1117,266 @@ async fn poll_assigns_currently_ready_job_when_future_candidates_fill_pre_time_o
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn poll_assigns_exactly_16_jobs_in_stable_order() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301','00000000-0000-4000-8000-000000000302',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs (tenant_id,job_id,contract_id,contract_version,payload_sha256,required_slots,priority,ready_at,max_attempts,state,closed_at) \
+             SELECT 'tenant-a','job-' || lpad(value::text,2,'0'),'ne.test.job','v1',decode(repeat('33',32),'hex'),1, \
+                    CASE WHEN value <= 3 THEN 10 WHEN value <= 16 THEN 9 ELSE 0 END, \
+                    CASE WHEN value <= 2 THEN clock_timestamp()-interval '3 seconds' \
+                         WHEN value = 3 THEN clock_timestamp()-interval '2 seconds' \
+                         ELSE clock_timestamp()-interval '1 second' END, \
+                    2,'ready',NULL \
+             FROM generate_series(1,17) value; RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create ordered seventeen-job queue");
+
+    let response = runtime_poll(
+        &pool,
+        &schema,
+        candidate_assignment_poll_sql("d8", "00000000-0000-4000-8000-000000000307", 2),
+    )
+    .await
+    .expect("poll assigns the bounded queue prefix");
+    let expected: Vec<String> = (1..=16).map(|value| format!("job-{value:02}")).collect();
+    let mut previous_position = 0;
+    for job_id in &expected {
+        let position = response.find(job_id);
+        assert!(position.is_some(), "response omits {job_id}: {response}");
+        let position = position.unwrap();
+        assert!(
+            position > previous_position,
+            "response lease order must follow priority, ready time, then job id: {response}"
+        );
+        previous_position = position;
+    }
+    assert!(
+        !response.contains("job-17"),
+        "the seventeenth job is outside the 16-lease response cap: {response}"
+    );
+    let leased: Vec<String> =
+        sqlx::query_scalar("SELECT job_id FROM jobs WHERE state = 'leased' ORDER BY job_id")
+            .fetch_all(&pool)
+            .await
+            .expect("inspect durable bounded leases");
+    assert_eq!(leased, expected, "durable leases match the response prefix");
+    let seventeenth_state: String =
+        sqlx::query_scalar("SELECT state FROM jobs WHERE job_id = 'job-17'")
+            .fetch_one(&pool)
+            .await
+            .expect("inspect the seventeenth job");
+    assert_eq!(seventeenth_state, "ready");
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn same_tenant_runners_skip_locked_candidates_without_duplicate_leases() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; \
+             INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) \
+             VALUES ('runner-other','tenant-a','active',1,1,NULL); \
+             INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) \
+             VALUES (decode(repeat('22',32),'hex'),'runner-other','tenant-a','active',1,NULL); \
+             SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301',clock_timestamp(),1,1,NULL), \
+             ('tenant-a','runner-other','00000000-0000-4000-8000-000000000311',clock_timestamp(),1,1,NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000301','00000000-0000-4000-8000-000000000302',1,1,clock_timestamp(),NULL,NULL), \
+             ('tenant-a','runner-other','00000000-0000-4000-8000-000000000311','00000000-0000-4000-8000-000000000312',1,1,clock_timestamp(),NULL,NULL); \
+             INSERT INTO jobs (tenant_id,job_id,contract_id,contract_version,payload_sha256,required_slots,priority,ready_at,max_attempts,state,closed_at) \
+             SELECT 'tenant-a','shared-' || lpad(value::text,2,'0'),'ne.test.job','v1',decode(repeat('33',32),'hex'),1,1,clock_timestamp()-interval '1 second',2,'ready',NULL \
+             FROM generate_series(1,17) value; \
+             INSERT INTO jobs VALUES ('tenant-a','recovery-blocker','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'leased',NULL); \
+             INSERT INTO job_attempts VALUES \
+             ('tenant-a','recovery-blocker','00000000-0000-4000-8000-000000000302','runner-a','00000000-0000-4000-8000-000000000313',1,clock_timestamp()-interval '1 hour',clock_timestamp()-interval '1 second','leased',NULL,NULL,NULL,NULL); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create same-tenant candidate contention fixture");
+
+    let mut blocker = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect owner recovery lock holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_control_plane_owner; \
+         SELECT 1 FROM job_attempts \
+         WHERE lease_id = '00000000-0000-4000-8000-000000000313'::uuid FOR UPDATE"
+    )))
+    .execute(&mut blocker)
+    .await
+    .expect("hold recovery row after the first poll locks candidate jobs");
+
+    let mut first_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect first production runtime poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut first_connection)
+    .await
+    .expect("set first production runtime role");
+    let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut first_connection)
+        .await
+        .expect("read first poll backend id");
+    let first_sql = candidate_assignment_poll_sql("e1", "00000000-0000-4000-8000-000000000314", 2);
+    let first_poll = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
+            .fetch_one(&mut first_connection)
+            .await
+    });
+    let mut observed_recovery_wait = false;
+    for _ in 0..20 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
+        )
+        .bind(first_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect first poll wait");
+        if waiting {
+            observed_recovery_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed_recovery_wait,
+        "first poll holds the complete candidate set before it waits on recovery"
+    );
+
+    let second_sql = basic_poll_sql(
+        "22",
+        "e2",
+        "00000000-0000-4000-8000-000000000311",
+        "00000000-0000-4000-8000-000000000315",
+        2,
+        Some(("00000000-0000-4000-8000-000000000312", 1)),
+    )
+    .replace(
+        "'supported_contracts','[]'::jsonb",
+        "'supported_contracts',jsonb_build_array(jsonb_build_object('id','ne.test.job','version','v1'))",
+    );
+    let mut second_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect second production runtime poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut second_connection)
+    .await
+    .expect("set second production runtime role");
+    let second_response = tokio::time::timeout(
+        Duration::from_millis(500),
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(second_sql))
+            .fetch_one(&mut second_connection),
+    )
+    .await
+    .expect("second runner is not blocked by the shared tenant authorization lock")
+    .expect("second production poll succeeds while candidates are skip-locked");
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut second_connection)
+        .await
+        .expect("reset second production runtime role");
+    assert!(
+        second_response.contains("\"leases\": []"),
+        "the full candidate superset is skip-locked by the first poll: {second_response}"
+    );
+    let second_runner_leases: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM job_attempts \
+         WHERE runner_id = 'runner-other' AND job_id LIKE 'shared-%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect no cross-runner lease mutation");
+    assert_eq!(second_runner_leases, 0);
+
+    sqlx::raw_sql(
+        "UPDATE job_attempts SET state = 'expired', closed_at = clock_timestamp() \
+         WHERE lease_id = '00000000-0000-4000-8000-000000000313'::uuid; \
+         UPDATE jobs SET state = 'dead_letter', closed_at = clock_timestamp() \
+         WHERE job_id = 'recovery-blocker'; COMMIT",
+    )
+    .execute(&mut blocker)
+    .await
+    .expect("release recovery blocker without exposing a ready job");
+    let first_response = first_poll
+        .await
+        .expect("join first poll")
+        .expect("first poll completes after recovery lock release");
+    assert_eq!(
+        first_response.matches("\"job_id\"").count(),
+        16,
+        "first poll leases the bounded durable candidate prefix: {first_response}"
+    );
+    let first_runner_leases: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM job_attempts \
+         WHERE runner_id = 'runner-a' AND job_id LIKE 'shared-%' AND state = 'leased'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect first runner leases");
+    assert_eq!(first_runner_leases, 16);
+
+    let later_sql = basic_poll_sql(
+        "22",
+        "e3",
+        "00000000-0000-4000-8000-000000000311",
+        "00000000-0000-4000-8000-000000000316",
+        3,
+        Some(("00000000-0000-4000-8000-000000000312", 1)),
+    )
+    .replace(
+        "'supported_contracts','[]'::jsonb",
+        "'supported_contracts',jsonb_build_array(jsonb_build_object('id','ne.test.job','version','v1'))",
+    );
+    let mut later_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect later second-runner poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut later_connection)
+    .await
+    .expect("set later production runtime role");
+    let later_response: String = sqlx::query_scalar(sqlx::AssertSqlSafe(later_sql))
+        .fetch_one(&mut later_connection)
+        .await
+        .expect("second runner leases remaining work after the first commits");
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut later_connection)
+        .await
+        .expect("reset later production runtime role");
+    assert!(later_response.contains("shared-17"), "{later_response}");
+    let remaining_runner: String = sqlx::query_scalar(
+        "SELECT runner_id FROM job_attempts WHERE job_id = 'shared-17' AND state = 'leased'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect durable remaining lease owner");
+    assert_eq!(remaining_runner, "runner-other");
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_applies_terminal_reports_before_new_assignment() {
     let (pool, schema) = migrated_pool().await;
     create_authorized_runner(&pool, &schema).await;
@@ -1157,14 +1439,10 @@ async fn poll_applies_terminal_reports_before_new_assignment() {
 async fn poll_rejects_more_than_64_terminal_reports_before_mutation() {
     let (pool, schema) = migrated_pool().await;
     create_report_failure_fixture(&pool, &schema).await;
-    let before = durable_poll_state(&pool).await;
-    raw(
+    let before = durable_poll_state(&pool, &schema).await;
+    let response = runtime_poll(
         &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
-    .await
-    .unwrap();
-    let response: String = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        &schema,
         "SELECT cp_fleet_poll( \
              decode(repeat('11',32),'hex'), decode(repeat('aa',32),'hex'), \
              jsonb_set( \
@@ -1181,13 +1459,11 @@ async fn poll_rejects_more_than_64_terminal_reports_before_mutation() {
              5000,15000,600 \
          )::text"
             .to_owned(),
-    ))
-    .fetch_one(&pool)
+    )
     .await
     .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
     assert!(response.contains("invalid_input"));
-    let after = durable_poll_state(&pool).await;
+    let after = durable_poll_state(&pool, &schema).await;
     assert_eq!(
         after, before,
         "65 reports are rejected before durable mutation"
@@ -1227,7 +1503,7 @@ async fn poll_rolls_back_valid_report_when_later_identity_mismatch_is_rejected()
             2,
         ),
     ] {
-        let before = durable_poll_state(&pool).await;
+        let before = durable_poll_state(&pool, &schema).await;
         let request_id = match name {
             "wrong_runner" => "00000000-0000-4000-8000-000000000111",
             "wrong_session" => "00000000-0000-4000-8000-000000000112",
@@ -1258,7 +1534,7 @@ async fn poll_rolls_back_valid_report_when_later_identity_mismatch_is_rejected()
             error.contains("terminal report does not match a live attempt"),
             "{name} reaches the report ownership/session/lease/generation check: {error}"
         );
-        let after = durable_poll_state(&pool).await;
+        let after = durable_poll_state(&pool, &schema).await;
         assert_eq!(
             after, before,
             "{name} rolls back the earlier valid report, receipt, sequence, and capacity"
@@ -1324,7 +1600,7 @@ async fn poll_renews_and_releases_live_leases_with_exact_milliseconds() {
 async fn poll_rejects_invalid_or_conflicting_lease_operations_atomically() {
     let (pool, schema) = migrated_pool().await;
     create_lease_operation_fixture(&pool, &schema).await;
-    let before = durable_poll_state(&pool).await;
+    let before = durable_poll_state(&pool, &schema).await;
 
     for (name, renewals, releases) in [
         (
@@ -1373,7 +1649,7 @@ async fn poll_rejects_invalid_or_conflicting_lease_operations_atomically() {
         .await;
         assert!(error.contains("lease operation"), "{name}: {error}");
         assert_eq!(
-            durable_poll_state(&pool).await,
+            durable_poll_state(&pool, &schema).await,
             before,
             "{name} rolls back every poll mutation"
         );
@@ -1403,7 +1679,7 @@ async fn poll_rejects_invalid_or_conflicting_lease_operations_atomically() {
     .await
     .expect("oversized operation list returns the fixed invalid-input response");
     assert!(response.contains("invalid_input"));
-    assert_eq!(durable_poll_state(&pool).await, before);
+    assert_eq!(durable_poll_state(&pool, &schema).await, before);
 
     drop_schema(&pool, &schema).await;
 }
@@ -1413,7 +1689,7 @@ async fn poll_rejects_invalid_or_conflicting_lease_operations_atomically() {
 async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() {
     let (pool, schema) = migrated_pool().await;
     create_authorized_runner(&pool, &schema).await;
-    let before = durable_poll_state(&pool).await;
+    let before = durable_poll_state(&pool, &schema).await;
     let first_gap = runtime_poll(
         &pool,
         &schema,
@@ -1429,7 +1705,7 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
     .await
     .expect("first sequence gap returns a response");
     assert!(first_gap.contains("sequence_gap"));
-    assert_eq!(durable_poll_state(&pool).await, before);
+    assert_eq!(durable_poll_state(&pool, &schema).await, before);
 
     let first = runtime_poll(
         &pool,
@@ -1474,7 +1750,7 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
     .await
     .expect("forward gap is permitted");
     assert!(forward.contains("accepted"));
-    let forward_state = durable_poll_state(&pool).await;
+    let forward_state = durable_poll_state(&pool, &schema).await;
 
     let exact = runtime_poll(
         &pool,
@@ -1493,7 +1769,7 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
     assert!(forward.contains("\"replay_status\": \"fresh\""));
     assert!(exact.contains("\"replay_status\": \"replayed\""));
     assert_ne!(exact, forward, "exact retry overlays its immutable core");
-    assert_eq!(durable_poll_state(&pool).await, forward_state);
+    assert_eq!(durable_poll_state(&pool, &schema).await, forward_state);
 
     let stale = runtime_poll(
         &pool,
@@ -1510,7 +1786,41 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
     .await
     .expect("stale sequence returns a response");
     assert!(stale.contains("sequence_gap"));
-    assert_eq!(durable_poll_state(&pool).await, forward_state);
+    assert_eq!(durable_poll_state(&pool, &schema).await, forward_state);
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn takeover_eligibility_helper_proves_exact_server_side_boundaries() {
+    let (pool, schema) = migrated_pool().await;
+    raw(
+        &pool,
+        format!("SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner"),
+    )
+    .await
+    .expect("set owner role for internal boundary helper");
+    let before_boundary: bool = sqlx::query_scalar(
+        "SELECT cp_takeover_eligible( \
+         '2040-01-01 00:00:00+00'::timestamptz, \
+         '2040-01-01 00:00:04.999+00'::timestamptz)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("evaluate the exact sub-five-second boundary");
+    let at_boundary: bool = sqlx::query_scalar(
+        "SELECT cp_takeover_eligible( \
+         '2040-01-01 00:00:00+00'::timestamptz, \
+         '2040-01-01 00:00:05+00'::timestamptz)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("evaluate the exact five-second boundary");
+    raw(&pool, "RESET ROLE".to_owned())
+        .await
+        .expect("reset owner role after internal boundary helper");
+    assert!(!before_boundary, "4.999 seconds must remain rate limited");
+    assert!(at_boundary, "exactly 5.000 seconds must permit takeover");
     drop_schema(&pool, &schema).await;
 }
 
@@ -1533,12 +1843,25 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
             .fetch_one(&pool)
             .await
             .unwrap();
+    let poll_uses_takeover_helper: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_functiondef( \
+         pg_catalog.to_regprocedure(pg_catalog.format('%I.cp_fleet_poll(bytea,bytea,jsonb,integer,integer,bigint)', $1))) \
+         LIKE pg_catalog.format('%%%I.cp_takeover_eligible(v_current_session_opened_at, v_now)%%', $1)",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect production takeover helper call");
+    assert!(
+        poll_uses_takeover_helper,
+        "production poll must pass its post-lock authoritative timestamp to the helper"
+    );
 
-    let before_rate_limit = durable_poll_state(&pool).await;
+    let before_rate_limit = durable_poll_state(&pool, &schema).await;
     let mut connection = pool.acquire().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET search_path TO \"{schema}\"; \
-         CREATE TEMP TABLE takeover_result (response TEXT NOT NULL); \
+         CREATE TEMP TABLE takeover_result (boundary TEXT NOT NULL, response TEXT NOT NULL); \
          DO $takeover$ \
          DECLARE v_response JSONB; \
          BEGIN \
@@ -1557,49 +1880,58 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
                  ),5000,15000,600 \
              ) INTO v_response; \
              RESET ROLE; \
-             INSERT INTO takeover_result VALUES (v_response::TEXT); \
+             INSERT INTO takeover_result VALUES ('4.900', v_response::TEXT); \
          END $takeover$"
     )))
     .execute(&mut *connection)
     .await
     .unwrap();
-    let limited: String = sqlx::query_scalar("SELECT response FROM takeover_result")
-        .fetch_one(&mut *connection)
-        .await
-        .unwrap();
+    let limited: String =
+        sqlx::query_scalar("SELECT response FROM takeover_result WHERE boundary = '4.900'")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
     assert!(limited.contains("takeover_rate_limited"), "{limited}");
-    assert_eq!(durable_poll_state(&pool).await, before_rate_limit);
+    assert_eq!(durable_poll_state(&pool, &schema).await, before_rate_limit);
 
-    raw(
-        &pool,
-        format!(
-            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
-         UPDATE runner_sessions SET opened_at = clock_timestamp() - interval '5 seconds' \
-         WHERE session_id = '{old_session}'::uuid; RESET ROLE"
-        ),
-    )
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; \
+         DO $takeover$ \
+         DECLARE v_response JSONB; \
+         BEGIN \
+             SET LOCAL ROLE cp_control_plane_owner; \
+             UPDATE \"{schema}\".runner_sessions \
+             SET opened_at = clock_timestamp() - interval '5 seconds' \
+             WHERE session_id = '{old_session}'::uuid; \
+             SET LOCAL ROLE cp_server_runtime; \
+             SELECT \"{schema}\".cp_fleet_poll( \
+                 decode(repeat('11',32),'hex'),decode(repeat('d3',32),'hex'), \
+                 jsonb_build_object( \
+                     'process_instance_id','00000000-0000-4000-8000-000000000133', \
+                     'session','null'::jsonb,'request_id','00000000-0000-4000-8000-000000000135','sequence',1, \
+                     'capacity',jsonb_build_object('revision',1,'configured_workspace_ceiling',1,'registered_workspaces',0,'resident_workspaces',0,'runnable_workspaces',0,'allocated_cpu_millicores',0,'allocated_memory_bytes',0,'warm_pool_reserved_slots',0,'profiles',jsonb_build_array('standard'),'operations',jsonb_build_array('create')), \
+                     'supported_contracts','[]'::jsonb,'renewals','[]'::jsonb,'releases','[]'::jsonb,'terminal_reports','[]'::jsonb \
+                 ),5000,15000,600 \
+             ) INTO v_response; \
+             RESET ROLE; \
+             INSERT INTO takeover_result VALUES ('5.000', v_response::TEXT); \
+         END $takeover$"
+    )))
+    .execute(&mut *connection)
     .await
     .unwrap();
-    let takeover = runtime_poll(
-        &pool,
-        &schema,
-        basic_poll_sql(
-            "11",
-            "d3",
-            "00000000-0000-4000-8000-000000000133",
-            "00000000-0000-4000-8000-000000000135",
-            1,
-            None,
-        ),
-    )
-    .await
-    .expect("five-second takeover is accepted");
+
+    let takeover: String =
+        sqlx::query_scalar("SELECT response FROM takeover_result WHERE boundary = '5.000'")
+            .fetch_one(&mut *connection)
+            .await
+            .expect("read server-side five-second takeover result");
     assert!(takeover.contains("accepted"));
     let generations: Vec<(String, i64, i64, bool)> = sqlx::query_as(
         "SELECT process_instance_id::TEXT, first_session_generation, last_session_generation, closed_at IS NOT NULL \
          FROM runner_process_instances ORDER BY process_instance_id",
     )
-    .fetch_all(&pool)
+    .fetch_all(&mut *connection)
     .await
     .unwrap();
     assert_eq!(
@@ -1614,16 +1946,16 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
             ),
         ]
     );
-    let old_closed: bool = sqlx::query_scalar(
-        "SELECT closed_at IS NOT NULL FROM runner_sessions WHERE session_id = $1::uuid",
-    )
+    let old_closed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT closed_at IS NOT NULL FROM \"{schema}\".runner_sessions WHERE session_id = $1::uuid"
+    )))
     .bind(&old_session)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!(old_closed);
 
-    let before_fenced = durable_poll_state(&pool).await;
+    let before_fenced = durable_poll_state(&pool, &schema).await;
     let fenced = runtime_poll(
         &pool,
         &schema,
@@ -1639,7 +1971,7 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
     .await
     .expect("old process is fenced with a response");
     assert!(fenced.contains("session_fenced"));
-    assert_eq!(durable_poll_state(&pool).await, before_fenced);
+    assert_eq!(durable_poll_state(&pool, &schema).await, before_fenced);
 
     raw(
         &pool,
@@ -1672,7 +2004,7 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
     .await
     .unwrap();
     assert_eq!(old_session_count, 0, "maintenance removes old detail rows");
-    let reopen_before = durable_poll_state(&pool).await;
+    let reopen_before = durable_poll_state(&pool, &schema).await;
     let reopen = runtime_poll(
         &pool,
         &schema,
@@ -1688,7 +2020,7 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
     .await
     .expect("closed process ID returns a fenced response");
     assert!(reopen.contains("session_fenced"));
-    assert_eq!(durable_poll_state(&pool).await, reopen_before);
+    assert_eq!(durable_poll_state(&pool, &schema).await, reopen_before);
     drop_schema(&pool, &schema).await;
 }
 
@@ -1707,7 +2039,7 @@ async fn poll_lifecycle_precedes_replay_and_suspension_is_sanitized() {
     .await
     .expect("create replay target");
     assert!(accepted.contains("accepted"));
-    let stable = durable_poll_state(&pool).await;
+    let stable = durable_poll_state(&pool, &schema).await;
 
     for (name, mutation, expected) in [
         (
@@ -1749,7 +2081,7 @@ async fn poll_lifecycle_precedes_replay_and_suspension_is_sanitized() {
             assert!(!response.contains("leases"));
         }
         assert_eq!(
-            durable_poll_state(&pool).await,
+            durable_poll_state(&pool, &schema).await,
             stable,
             "{name} is read-only"
         );

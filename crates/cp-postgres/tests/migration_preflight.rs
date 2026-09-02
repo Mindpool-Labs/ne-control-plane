@@ -176,10 +176,10 @@ async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
     let fleet_functions: String = sqlx::query_scalar(
         "SELECT COALESCE(string_agg(p.proname || '(' || pg_catalog.oidvectortypes(p.proargtypes) || ')', ',' ORDER BY p.proname, p.oid), '') \
          FROM pg_catalog.pg_proc p \
-         WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
+        WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
            AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
                              'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range', \
-                             'cp_guard_runner_session_generation')",
+                             'cp_guard_runner_session_generation', 'cp_takeover_eligible')",
     )
     .bind(schema)
     .fetch_one(pool)
@@ -187,7 +187,7 @@ async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
     .expect("enumerate fleet functions");
     assert_eq!(
         fleet_functions,
-        "cp_fleet_maintain(integer, integer, bigint, integer),cp_fleet_poll(bytea, bytea, jsonb, integer, integer, bigint),cp_guard_job_attempt_generation(),cp_guard_process_generation_range(),cp_guard_runner_session_generation()"
+        "cp_fleet_maintain(integer, integer, bigint, integer),cp_fleet_poll(bytea, bytea, jsonb, integer, integer, bigint),cp_guard_job_attempt_generation(),cp_guard_process_generation_range(),cp_guard_runner_session_generation(),cp_takeover_eligible(timestamp with time zone, timestamp with time zone)"
     );
 
     for (signature, runtime_execute) in [
@@ -199,6 +199,10 @@ async fn assert_exact_fleet_acl_inventory(pool: &PgPool, schema: &str) {
         ("cp_guard_job_attempt_generation()", false),
         ("cp_guard_process_generation_range()", false),
         ("cp_guard_runner_session_generation()", false),
+        (
+            "cp_takeover_eligible(timestamp with time zone,timestamp with time zone)",
+            false,
+        ),
     ] {
         let safe: bool = sqlx::query_scalar(
             "SELECT p.proowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
@@ -290,7 +294,7 @@ async fn assert_no_fleet_objects(pool: &PgPool, schema: &str) {
              WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
                AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
                                  'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range', \
-                                 'cp_guard_runner_session_generation') \
+                                 'cp_guard_runner_session_generation', 'cp_takeover_eligible') \
            )",
     )
     .bind(schema)
@@ -300,6 +304,220 @@ async fn assert_no_fleet_objects(pool: &PgPool, schema: &str) {
     assert_eq!(
         fleet_objects, 0,
         "failed migration left fleet objects behind"
+    );
+}
+
+async fn assert_failed_0004_preserves_0003_baseline(pool: &PgPool, schema: &str) {
+    assert_no_fleet_objects(pool, schema).await;
+    let runner_constraint: String = sqlx::query_scalar(
+        "SELECT pg_catalog.pg_get_constraintdef(c.oid) \
+         FROM pg_catalog.pg_constraint c \
+         JOIN pg_catalog.pg_class r ON r.oid = c.conrelid \
+         WHERE r.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND r.relname = 'runners' AND c.conname = 'runners_state_check'",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect unchanged 0003 runner constraint");
+    assert!(
+        !runner_constraint.contains("draining"),
+        "failed 0004 must not replace the 0003 runner constraint"
+    );
+    let owner_schema_create: bool = sqlx::query_scalar(
+        "SELECT pg_catalog.has_schema_privilege('cp_control_plane_owner', n.oid, 'CREATE') \
+         FROM pg_catalog.pg_namespace n WHERE n.oid = pg_catalog.to_regnamespace($1)",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect failed migration schema privilege");
+    assert!(
+        !owner_schema_create,
+        "failed 0004 must not broaden owner CREATE"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_retries() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean capability-baseline cluster");
+    let probe = unique_name("cp_fleet_baseline_probe");
+    let database_name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("read test database name");
+
+    create_capability_roles(&pool).await;
+    raw(&pool, format!("CREATE ROLE \"{probe}\" NOLOGIN"))
+        .await
+        .expect("create capability-baseline probe");
+    let mut accepted_drift_cases = Vec::new();
+
+    let cases = [
+        (
+            "role_attribute",
+            "ALTER ROLE cp_server_runtime LOGIN".to_owned(),
+            "ALTER ROLE cp_server_runtime NOLOGIN".to_owned(),
+        ),
+        (
+            "incoming_membership",
+            format!("GRANT \"{probe}\" TO cp_server_runtime"),
+            format!("REVOKE \"{probe}\" FROM cp_server_runtime"),
+        ),
+        (
+            "outgoing_membership",
+            format!("GRANT cp_server_runtime TO \"{probe}\""),
+            format!("REVOKE cp_server_runtime FROM \"{probe}\""),
+        ),
+        (
+            "database_privilege",
+            format!("GRANT CREATE ON DATABASE \"{database_name}\" TO cp_server_runtime"),
+            format!("REVOKE CREATE ON DATABASE \"{database_name}\" FROM cp_server_runtime"),
+        ),
+    ];
+
+    for (name, drift, cleanup) in cases {
+        let schema = unique_name(&format!("cp_fleet_baseline_{name}"));
+        create_schema_through_0003(&pool, &schema).await;
+        raw(&pool, drift).await.expect("inject capability drift");
+        let rejected = apply_0004_result(&pool, &schema).await.is_err();
+        if rejected {
+            assert_failed_0004_preserves_0003_baseline(&pool, &schema).await;
+        } else {
+            accepted_drift_cases.push(name);
+        }
+        raw(&pool, cleanup).await.expect("remove capability drift");
+        if rejected {
+            apply_0004_result(&pool, &schema)
+                .await
+                .expect("clean retry after capability drift");
+            assert_exact_fleet_acl_inventory(&pool, &schema).await;
+        }
+        drop_schema(&pool, &schema).await;
+    }
+
+    for name in [
+        "schema_privilege",
+        "relation_privilege",
+        "sequence_privilege",
+        "function_privilege",
+        "ownership",
+        "target_default_acl",
+        "unknown_named_grantee",
+    ] {
+        let schema = unique_name(&format!("cp_fleet_baseline_{name}"));
+        create_schema_through_0003(&pool, &schema).await;
+        let (drift, cleanup) = match name {
+            "schema_privilege" => (
+                format!("GRANT CREATE ON SCHEMA \"{schema}\" TO cp_server_runtime"),
+                format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM cp_server_runtime"),
+            ),
+            "relation_privilege" => (
+                format!("GRANT UPDATE ON \"{schema}\".tenants TO cp_server_runtime"),
+                format!("REVOKE UPDATE ON \"{schema}\".tenants FROM cp_server_runtime"),
+            ),
+            "sequence_privilege" => (
+                format!(
+                    "CREATE SEQUENCE \"{schema}\".baseline_sequence; \
+                     GRANT USAGE ON SEQUENCE \"{schema}\".baseline_sequence TO cp_server_runtime"
+                ),
+                format!(
+                    "REVOKE USAGE ON SEQUENCE \"{schema}\".baseline_sequence FROM cp_server_runtime; \
+                     DROP SEQUENCE \"{schema}\".baseline_sequence"
+                ),
+            ),
+            "function_privilege" => (
+                format!(
+                    "CREATE FUNCTION \"{schema}\".baseline_probe() RETURNS INTEGER LANGUAGE sql AS 'SELECT 1'; \
+                     REVOKE ALL ON FUNCTION \"{schema}\".baseline_probe() FROM PUBLIC; \
+                     GRANT EXECUTE ON FUNCTION \"{schema}\".baseline_probe() TO cp_server_runtime"
+                ),
+                format!("DROP FUNCTION \"{schema}\".baseline_probe()"),
+            ),
+            "ownership" => (
+                format!("ALTER TABLE \"{schema}\".runners OWNER TO cp_control_plane_owner"),
+                format!(
+                    "ALTER TABLE \"{schema}\".runners OWNER TO CURRENT_USER; \
+                     REVOKE ALL ON \"{schema}\".runners FROM cp_control_plane_owner; \
+                     GRANT SELECT, UPDATE ON \"{schema}\".runners TO cp_control_plane_owner"
+                ),
+            ),
+            "target_default_acl" => (
+                format!(
+                    "ALTER DEFAULT PRIVILEGES IN SCHEMA \"{schema}\" \
+                     GRANT SELECT ON TABLES TO \"{probe}\""
+                ),
+                format!(
+                    "ALTER DEFAULT PRIVILEGES IN SCHEMA \"{schema}\" \
+                     REVOKE SELECT ON TABLES FROM \"{probe}\""
+                ),
+            ),
+            "unknown_named_grantee" => (
+                format!("GRANT SELECT ON \"{schema}\".tenants TO \"{probe}\""),
+                format!("REVOKE SELECT ON \"{schema}\".tenants FROM \"{probe}\""),
+            ),
+            _ => unreachable!("fixed capability baseline case"),
+        };
+        raw(&pool, drift).await.expect("inject target-schema drift");
+        let rejected = apply_0004_result(&pool, &schema).await.is_err();
+        if rejected {
+            assert_failed_0004_preserves_0003_baseline(&pool, &schema).await;
+        } else {
+            accepted_drift_cases.push(name);
+        }
+        raw(&pool, cleanup)
+            .await
+            .expect("remove target-schema drift");
+        if rejected {
+            apply_0004_result(&pool, &schema)
+                .await
+                .expect("clean retry after target-schema drift");
+            assert_exact_fleet_acl_inventory(&pool, &schema).await;
+        }
+        drop_schema(&pool, &schema).await;
+    }
+    let global_schema = unique_name("cp_fleet_baseline_global_default");
+    create_schema_through_0003(&pool, &global_schema).await;
+    raw(
+        &pool,
+        format!(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE cp_server_runtime \
+             GRANT SELECT ON TABLES TO \"{probe}\""
+        ),
+    )
+    .await
+    .expect("inject global default ACL drift");
+    let global_rejected = apply_0004_result(&pool, &global_schema).await.is_err();
+    if global_rejected {
+        assert_failed_0004_preserves_0003_baseline(&pool, &global_schema).await;
+    } else {
+        accepted_drift_cases.push("global_default_acl");
+    }
+    raw(
+        &pool,
+        format!(
+            "ALTER DEFAULT PRIVILEGES FOR ROLE cp_server_runtime \
+             REVOKE SELECT ON TABLES FROM \"{probe}\""
+        ),
+    )
+    .await
+    .expect("remove global default ACL drift");
+    if global_rejected {
+        apply_0004(&pool, &global_schema).await;
+        assert_exact_fleet_acl_inventory(&pool, &global_schema).await;
+    }
+    drop_schema(&pool, &global_schema).await;
+
+    raw(&pool, format!("DROP ROLE \"{probe}\""))
+        .await
+        .expect("remove capability-baseline probe");
+    drop_capability_roles(&pool).await;
+    assert!(
+        accepted_drift_cases.is_empty(),
+        "0004 accepted post-0003 capability baseline drift: {accepted_drift_cases:?}"
     );
 }
 
@@ -808,6 +1026,30 @@ async fn fleet_migration_rehearses_upgrade_from_0003_without_losing_authorizatio
 
 #[tokio::test]
 #[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn fleet_migration_accepts_the_0003_compatible_public_usage_schema_acl() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean public-usage baseline cluster");
+    let schema = unique_name("cp_fleet_public_usage");
+
+    create_capability_roles(&pool).await;
+    create_schema_through_0003(&pool, &schema).await;
+    raw(
+        &pool,
+        format!("GRANT USAGE ON SCHEMA \"{schema}\" TO PUBLIC"),
+    )
+    .await
+    .expect("add the standard non-CREATE public schema usage privilege");
+
+    apply_0004(&pool, &schema).await;
+    assert_exact_fleet_acl_inventory(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
 async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_drift() {
     let pool = PgPool::connect(&clean_cluster_url())
         .await
@@ -830,7 +1072,7 @@ async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_
             .await
             .expect_err("wrong-kind runtime role must reject 0004")
             .to_string(),
-        "fleet migration requires safe capability roles",
+        "fleet migration requires exact 0003 capability baseline",
     );
     assert_no_fleet_objects(&pool, &wrong_kind_schema).await;
     raw(&pool, "ALTER ROLE cp_server_runtime NOLOGIN".to_owned())
@@ -849,7 +1091,7 @@ async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_
             .await
             .expect_err("incoming capability membership must reject 0004")
             .to_string(),
-        "fleet migration requires capability roles without incoming memberships",
+        "fleet migration requires exact 0003 capability baseline",
     );
     assert_no_fleet_objects(&pool, &membership_schema).await;
     raw(
@@ -878,7 +1120,7 @@ async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_
          WHERE p.pronamespace = pg_catalog.to_regnamespace($1) \
            AND p.proname IN ('cp_fleet_poll', 'cp_fleet_maintain', \
                              'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range', \
-                             'cp_guard_runner_session_generation')",
+                             'cp_guard_runner_session_generation', 'cp_takeover_eligible')",
     )
     .bind(&object_schema)
     .fetch_one(&pool)
@@ -907,7 +1149,7 @@ async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_
             .await
             .expect_err("unsafe incoming default ACL must reject 0004")
             .to_string(),
-        "fleet migration would inherit unsafe default privileges",
+        "fleet migration requires exact 0003 capability baseline",
     );
     assert_no_fleet_objects(&pool, &default_acl_schema).await;
     raw(
@@ -926,7 +1168,7 @@ async fn fleet_migration_rejects_role_object_and_default_acl_collisions_without_
             .await
             .expect_err("unsafe function default ACL must reject 0004")
             .to_string(),
-        "fleet migration would inherit unsafe default privileges",
+        "fleet migration requires exact 0003 capability baseline",
     );
     assert_no_fleet_objects(&pool, &default_acl_schema).await;
     raw(
@@ -976,9 +1218,20 @@ async fn fleet_migration_concurrent_application_leaves_one_usable_exact_schema()
         apply_0004_result(&pool, &schema),
         apply_0004_result(&pool, &schema)
     );
+    let success_count = usize::from(first.is_ok()) + usize::from(second.is_ok());
+    assert_eq!(
+        success_count, 1,
+        "exactly one concurrent 0004 application must succeed: {first:?} / {second:?}"
+    );
+    let failure = [first, second]
+        .into_iter()
+        .find_map(Result::err)
+        .expect("the other concurrent migration must fail deterministically");
     assert!(
-        first.is_ok() || second.is_ok(),
-        "at least one concurrent 0004 application must establish the schema: {first:?} / {second:?}"
+        failure
+            .to_string()
+            .contains("fleet migration target already contains fleet objects"),
+        "concurrent loser must fail only after the winner establishes the exact schema: {failure}"
     );
     assert_exact_fleet_acl_inventory(&pool, &schema).await;
 

@@ -5,7 +5,9 @@ DECLARE
     v_schema NAME := pg_catalog.current_schema();
     v_schema_oid OID;
     v_relation RECORD;
-    v_capability_role_unsafe BOOLEAN;
+    v_runtime_role_oid OID;
+    v_owner_role_oid OID;
+    v_recorder_oid OID;
 BEGIN
     IF v_schema IS NULL
        OR v_schema IN ('pg_catalog', 'information_schema')
@@ -21,38 +23,6 @@ BEGIN
     -- Serialize the migration decision itself. A concurrent retry either sees
     -- this complete schema or fails before it changes any existing object.
     PERFORM pg_catalog.pg_advisory_xact_lock(1313165891);
-
-    SELECT bool_or(rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole
-                   OR rolreplication OR rolbypassrls OR rolinherit)
-    INTO v_capability_role_unsafe
-    FROM pg_catalog.pg_roles
-    WHERE rolname IN ('cp_server_runtime', 'cp_control_plane_owner');
-    IF COALESCE(v_capability_role_unsafe, true) THEN
-        RAISE EXCEPTION 'fleet migration requires safe capability roles';
-    END IF;
-    IF EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_auth_members membership
-        JOIN pg_catalog.pg_roles capability_role ON capability_role.oid = membership.member
-        WHERE capability_role.rolname IN ('cp_server_runtime', 'cp_control_plane_owner')
-    ) THEN
-        RAISE EXCEPTION 'fleet migration requires capability roles without incoming memberships';
-    END IF;
-
-    -- Objects are created under the migration role before ownership transfer.
-    -- Do not let a caller's default ACL silently survive that transfer.
-    IF EXISTS (
-        SELECT 1
-        FROM pg_catalog.pg_default_acl default_acl
-        CROSS JOIN LATERAL pg_catalog.aclexplode(default_acl.defaclacl) privilege
-        WHERE default_acl.defaclrole = (
-                  SELECT oid FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER
-              )
-          AND default_acl.defaclnamespace IN (0, v_schema_oid)
-          AND default_acl.defaclobjtype IN ('r', 'f')
-    ) THEN
-        RAISE EXCEPTION 'fleet migration would inherit unsafe default privileges';
-    END IF;
     IF EXISTS (
         SELECT 1 FROM pg_catalog.pg_class relation_row
         WHERE relation_row.relnamespace = v_schema_oid
@@ -63,11 +33,196 @@ BEGIN
         WHERE function_row.pronamespace = v_schema_oid
         AND function_row.proname IN ('cp_fleet_poll', 'cp_fleet_maintain',
               'cp_guard_job_attempt_generation', 'cp_guard_process_generation_range',
-              'cp_guard_runner_session_generation')
+              'cp_guard_runner_session_generation', 'cp_takeover_eligible')
     ) THEN
         RAISE EXCEPTION 'fleet migration target already contains fleet objects';
     END IF;
 
+    SELECT oid INTO v_runtime_role_oid
+    FROM pg_catalog.pg_roles WHERE rolname = 'cp_server_runtime';
+    SELECT oid INTO v_owner_role_oid
+    FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner';
+
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_roles role_row
+        WHERE role_row.oid IN (v_runtime_role_oid, v_owner_role_oid)
+          AND (role_row.rolcanlogin OR role_row.rolsuper OR role_row.rolcreatedb
+               OR role_row.rolcreaterole OR role_row.rolreplication
+               OR role_row.rolbypassrls OR role_row.rolinherit)
+    ) THEN
+        RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_auth_members membership
+        WHERE membership.member IN (v_runtime_role_oid, v_owner_role_oid)
+           OR membership.roleid IN (v_runtime_role_oid, v_owner_role_oid)
+    ) THEN
+        RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
+    END IF;
+
+    -- 0004 extends the exact 0003 capability footprint.  It never repairs
+    -- drift: all role, membership, database, schema, ACL, ownership, and
+    -- default-ACL checks happen before any 0004 DDL or grant transition.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_database database_row
+        LEFT JOIN LATERAL pg_catalog.aclexplode(database_row.datacl) privilege ON TRUE
+        WHERE database_row.datname = pg_catalog.current_database()
+          AND (database_row.datdba IN (v_runtime_role_oid, v_owner_role_oid)
+               OR privilege.grantee IN (v_runtime_role_oid, v_owner_role_oid))
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_namespace schema_row
+        WHERE schema_row.oid = v_schema_oid
+          AND schema_row.nspowner NOT IN (v_runtime_role_oid, v_owner_role_oid)
+          AND pg_catalog.has_schema_privilege(v_runtime_role_oid, schema_row.oid, 'USAGE')
+          AND NOT pg_catalog.has_schema_privilege(v_runtime_role_oid, schema_row.oid, 'CREATE')
+          AND pg_catalog.has_schema_privilege(v_owner_role_oid, schema_row.oid, 'USAGE')
+          AND NOT pg_catalog.has_schema_privilege(v_owner_role_oid, schema_row.oid, 'CREATE')
+    ) OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace schema_row
+        CROSS JOIN LATERAL pg_catalog.aclexplode(schema_row.nspacl) privilege
+        WHERE schema_row.oid = v_schema_oid
+          AND NOT (
+              (privilege.grantee = schema_row.nspowner
+               AND privilege.privilege_type IN ('USAGE', 'CREATE')
+               AND NOT privilege.is_grantable)
+              OR (privilege.grantee = v_runtime_role_oid
+               AND privilege.privilege_type = 'USAGE' AND NOT privilege.is_grantable)
+              OR (privilege.grantee = v_owner_role_oid
+                  AND privilege.privilege_type = 'USAGE' AND NOT privilege.is_grantable)
+              OR (privilege.grantee = 0
+                  AND privilege.privilege_type = 'USAGE' AND NOT privilege.is_grantable)
+          )
+    ) THEN
+        RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_default_acl default_acl
+        LEFT JOIN LATERAL pg_catalog.aclexplode(default_acl.defaclacl) privilege ON TRUE
+        WHERE default_acl.defaclnamespace IN (0, v_schema_oid)
+          AND (
+              default_acl.defaclrole IN (v_runtime_role_oid, v_owner_role_oid)
+              OR privilege.grantee IN (v_runtime_role_oid, v_owner_role_oid)
+              OR (default_acl.defaclrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER)
+                  AND default_acl.defaclobjtype IN ('r', 'S', 'f'))
+          )
+    ) THEN
+        RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class relation_row
+        WHERE relation_row.relnamespace = v_schema_oid
+          AND relation_row.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+          AND (relation_row.relkind <> 'r'
+               OR relation_row.relname NOT IN ('_sqlx_migrations', 'tenants', 'runners',
+                   'runner_certificates', 'runner_attestation_bindings', 'snapshot_bindings',
+                   'restore_grants', 'spent_attestation_nonces'))
+    ) OR (
+        SELECT count(*) FROM pg_catalog.pg_class relation_row
+        WHERE relation_row.relnamespace = v_schema_oid AND relation_row.relkind = 'r'
+    ) <> 8
+    OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class relation_row
+        WHERE relation_row.relnamespace = v_schema_oid
+          AND relation_row.relkind = 'r'
+          AND relation_row.relowner IN (v_runtime_role_oid, v_owner_role_oid)
+    ) OR EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_class relation_row
+        CROSS JOIN LATERAL pg_catalog.aclexplode(relation_row.relacl) privilege
+        WHERE relation_row.relnamespace = v_schema_oid AND relation_row.relkind = 'r'
+          AND NOT (
+              (privilege.grantee = relation_row.relowner AND NOT privilege.is_grantable
+               AND privilege.privilege_type IN (
+                   'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'))
+              OR (privilege.grantee = v_runtime_role_oid AND NOT privilege.is_grantable AND (
+                  (privilege.privilege_type = 'SELECT' AND relation_row.relname IN (
+                      '_sqlx_migrations', 'tenants', 'runners', 'runner_certificates',
+                      'runner_attestation_bindings', 'snapshot_bindings', 'restore_grants',
+                      'spent_attestation_nonces'))
+                  OR (privilege.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')
+                      AND relation_row.relname = 'spent_attestation_nonces')
+              ))
+              OR (privilege.grantee = v_owner_role_oid AND (
+                  (privilege.privilege_type IN ('SELECT', 'UPDATE') AND relation_row.relname IN (
+                      'tenants', 'runners', 'runner_certificates', 'runner_attestation_bindings',
+                      'snapshot_bindings'))
+                  OR (privilege.privilege_type = 'INSERT' AND relation_row.relname = 'snapshot_bindings')
+              ))
+          )
+    ) OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class relation_row
+        WHERE relation_row.relnamespace = v_schema_oid AND relation_row.relkind = 'r'
+          AND (
+              pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'SELECT')
+                  <> (relation_row.relname IN ('_sqlx_migrations', 'tenants', 'runners',
+                      'runner_certificates', 'runner_attestation_bindings', 'snapshot_bindings',
+                      'restore_grants', 'spent_attestation_nonces'))
+              OR pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'INSERT')
+                  <> (relation_row.relname = 'spent_attestation_nonces')
+              OR pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'UPDATE')
+                  <> (relation_row.relname = 'spent_attestation_nonces')
+              OR pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'DELETE')
+                  <> (relation_row.relname = 'spent_attestation_nonces')
+              OR pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'TRUNCATE')
+              OR pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'REFERENCES')
+              OR pg_catalog.has_table_privilege(v_runtime_role_oid, relation_row.oid, 'TRIGGER')
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'SELECT')
+                  <> (relation_row.relname IN ('tenants', 'runners', 'runner_certificates',
+                      'runner_attestation_bindings', 'snapshot_bindings'))
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'UPDATE')
+                  <> (relation_row.relname IN ('tenants', 'runners', 'runner_certificates',
+                      'runner_attestation_bindings', 'snapshot_bindings'))
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'INSERT')
+                  <> (relation_row.relname = 'snapshot_bindings')
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'DELETE')
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'TRUNCATE')
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'REFERENCES')
+              OR pg_catalog.has_table_privilege(v_owner_role_oid, relation_row.oid, 'TRIGGER')
+          )
+    ) THEN
+        RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
+    END IF;
+    SELECT pg_catalog.to_regprocedure(
+        pg_catalog.format(
+            '%I.cp_record_snapshot_binding(text,text,text,bytea,text,bytea,bytea,bigint)',
+            v_schema
+        )
+    ) INTO v_recorder_oid;
+    IF v_recorder_oid IS NULL
+       OR EXISTS (
+           SELECT 1 FROM pg_catalog.pg_proc function_row
+           WHERE function_row.pronamespace = v_schema_oid
+             AND function_row.oid <> v_recorder_oid
+       )
+       OR NOT EXISTS (
+           SELECT 1 FROM pg_catalog.pg_proc function_row
+           WHERE function_row.oid = v_recorder_oid
+             AND function_row.proowner = v_owner_role_oid
+             AND function_row.prosecdef
+             AND pg_catalog.has_function_privilege(v_runtime_role_oid, function_row.oid, 'EXECUTE')
+             AND pg_catalog.has_function_privilege(v_owner_role_oid, function_row.oid, 'EXECUTE')
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM pg_catalog.pg_proc function_row
+           CROSS JOIN LATERAL pg_catalog.aclexplode(
+               COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))
+           ) privilege
+           WHERE function_row.oid = v_recorder_oid
+             AND (
+                 privilege.grantee = 0
+                 OR privilege.grantee NOT IN (v_runtime_role_oid, v_owner_role_oid)
+                 OR privilege.privilege_type <> 'EXECUTE'
+                 OR (privilege.grantee = v_runtime_role_oid AND privilege.is_grantable)
+             )
+       ) THEN
+        RAISE EXCEPTION 'fleet migration requires exact 0003 capability baseline';
+    END IF;
     -- This is the only temporary schema CREATE grant. It is required for the
     -- ownership transfer below and is revoked before this transaction commits.
     EXECUTE pg_catalog.format('GRANT USAGE, CREATE ON SCHEMA %I TO cp_control_plane_owner', v_schema);
@@ -302,6 +457,19 @@ CREATE TRIGGER runner_sessions_generation_in_process_range
 BEFORE INSERT OR UPDATE ON %1$I.runner_sessions
 FOR EACH ROW EXECUTE FUNCTION %1$I.cp_guard_runner_session_generation();
 $fleet_guards$, v_schema);
+
+    EXECUTE pg_catalog.format($takeover_eligibility$
+CREATE FUNCTION %1$I.cp_takeover_eligible(
+    p_opened_at TIMESTAMPTZ,
+    p_authoritative_now TIMESTAMPTZ
+) RETURNS BOOLEAN
+LANGUAGE SQL
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $body$
+    SELECT $2 >= $1 + pg_catalog.make_interval(secs => 5)
+$body$
+$takeover_eligibility$, v_schema);
 
     EXECUTE pg_catalog.format($fleet_poll$
 CREATE FUNCTION %1$I.cp_fleet_poll(
@@ -630,7 +798,7 @@ BEGIN
             RETURN pg_catalog.jsonb_build_object('status', 'sequence_gap', 'expected_sequence', 1);
         END IF;
         IF v_session_id IS NOT NULL THEN
-            IF v_now < v_current_session_opened_at + pg_catalog.make_interval(secs => 5) THEN
+            IF NOT %1$I.cp_takeover_eligible(v_current_session_opened_at, v_now) THEN
                 RETURN pg_catalog.jsonb_build_object('status', 'takeover_rate_limited');
             END IF;
             UPDATE %1$I.runner_sessions
@@ -953,7 +1121,8 @@ $fleet_maintain$, v_schema);
          ALTER FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) OWNER TO cp_control_plane_owner;
          ALTER FUNCTION %1$I.cp_guard_job_attempt_generation() OWNER TO cp_control_plane_owner;
          ALTER FUNCTION %1$I.cp_guard_process_generation_range() OWNER TO cp_control_plane_owner;
-         ALTER FUNCTION %1$I.cp_guard_runner_session_generation() OWNER TO cp_control_plane_owner',
+         ALTER FUNCTION %1$I.cp_guard_runner_session_generation() OWNER TO cp_control_plane_owner;
+         ALTER FUNCTION %1$I.cp_takeover_eligible(TIMESTAMPTZ, TIMESTAMPTZ) OWNER TO cp_control_plane_owner',
         v_schema
     );
     FOR v_relation IN
@@ -982,6 +1151,7 @@ $fleet_maintain$, v_schema);
     EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_job_attempt_generation() FROM PUBLIC, cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_process_generation_range() FROM PUBLIC, cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_guard_runner_session_generation() FROM PUBLIC, cp_server_runtime', v_schema);
+    EXECUTE pg_catalog.format('REVOKE ALL ON FUNCTION %1$I.cp_takeover_eligible(TIMESTAMPTZ, TIMESTAMPTZ) FROM PUBLIC, cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %1$I.cp_fleet_poll(BYTEA, BYTEA, JSONB, INTEGER, INTEGER, BIGINT) TO cp_server_runtime', v_schema);
     EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION %1$I.cp_fleet_maintain(INTEGER, INTEGER, BIGINT, INTEGER) TO cp_server_runtime', v_schema);
     EXECUTE 'RESET ROLE';
