@@ -3472,6 +3472,71 @@ async fn adapter_foreign_recovery_samples_expiry_only_after_attempt_and_job_lock
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_recovery_prioritizes_expired_attempt_over_32_lower_sorted_live_attempts() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "SET ROLE cp_control_plane_owner; \
+         INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','550e8400-e29b-41d4-a716-446655440291',clock_timestamp(),1,1,NULL); \
+         INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','550e8400-e29b-41d4-a716-446655440291','550e8400-e29b-41d4-a716-446655440292',1,1,clock_timestamp(),NULL,NULL); \
+         INSERT INTO jobs (tenant_id,job_id,contract_id,contract_version,payload_sha256,required_slots,priority,ready_at,max_attempts,state,closed_at) \
+             SELECT 'tenant-a','aa-live-' || lpad(value::text,2,'0'),'ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'leased',NULL \
+             FROM generate_series(1,32) value; \
+         INSERT INTO job_attempts (tenant_id,job_id,session_id,runner_id,lease_id,attempt_generation,leased_at,lease_expires_at,state,closed_at,terminal_result_code,cpu_milliseconds,output_bytes) \
+             SELECT 'tenant-a','aa-live-' || lpad(value::text,2,'0'),'550e8400-e29b-41d4-a716-446655440292','runner-a', \
+                    ('550e8400-e29b-41d4-a716-' || lpad(value::text,12,'0'))::uuid,1,clock_timestamp(),clock_timestamp()+interval '1 hour','leased',NULL,NULL,NULL,NULL \
+             FROM generate_series(1,32) value; \
+         INSERT INTO jobs VALUES ('tenant-a','zz-expired','ne.test.job','v1',decode(repeat('44',32),'hex'),1,0,clock_timestamp(),2,'leased',NULL); \
+         INSERT INTO job_attempts VALUES ('tenant-a','zz-expired','550e8400-e29b-41d4-a716-446655440292','runner-a','550e8400-e29b-41d4-a716-446655440333',1,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '1 second','leased',NULL,NULL,NULL,NULL); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create 32-live plus one-expired retained-recovery fixture");
+
+    // The production mutation is bounded recovery selection. Job-identity
+    // ordering must not allow 32 lower-sorted live attempts to hide expiry.
+    let FleetStoreOutcome::Accepted(response) = store
+        .poll(
+            FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+            &contract_poll_for_process(
+                "550e8400-e29b-41d4-a716-446655440291",
+                2,
+                "550e8400-e29b-41d4-a716-446655440293",
+                Some(("550e8400-e29b-41d4-a716-446655440292", 1)),
+            ),
+        )
+        .await
+        .expect("bounded recovery poll")
+    else {
+        unreachable!("recovery poll is accepted")
+    };
+    assert!(
+        response.leases.is_empty(),
+        "leased jobs are not new assignments"
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i64, i64, i64, i64)>(
+            "SELECT (SELECT state FROM jobs WHERE job_id = 'zz-expired'), \
+                    (SELECT state FROM job_attempts WHERE job_id = 'zz-expired'), \
+                    (SELECT count(*)::BIGINT FROM jobs WHERE job_id LIKE 'aa-live-%' AND state = 'leased'), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id LIKE 'aa-live-%' AND state = 'leased'), \
+                    (SELECT count(*)::BIGINT FROM jobs WHERE state = 'ready'), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE state = 'expired')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read bounded recovery durable state"),
+        ("ready".to_owned(), "expired".to_owned(), 32, 32, 1, 1),
+        "only the expired higher-sorted job and attempt transition",
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_binds_only_validated_authority_values_in_one_database_call() {
     let (pool, schema) = fake_function_pool(json!({
         "status":"accepted", "protocol_version":1,
