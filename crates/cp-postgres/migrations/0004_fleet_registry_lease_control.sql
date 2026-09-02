@@ -810,9 +810,11 @@ BEGIN
     LOOP
         v_candidate_job_ids := pg_catalog.array_append(v_candidate_job_ids, v_candidate.job_id);
     END LOOP;
-    -- One tenant-scoped recovery scanner retains the complete bounded lock set
-    -- before time is sampled. Concurrent pollers keep progressing through the
-    -- independent candidate path instead of waiting behind recovery locks.
+    -- One tenant-scoped recovery scanner retains a bounded earliest-expiry
+    -- identity set without taking an incompatible row-lock order. The retained
+    -- rows are locked below in the global job/generation order before time is
+    -- sampled. Concurrent pollers keep progressing through the independent
+    -- candidate path instead of waiting behind recovery locks.
     v_recovery_leader := pg_catalog.pg_try_advisory_xact_lock(
         pg_catalog.hashtextextended(v_tenant_id, 1313165891)
     );
@@ -822,9 +824,22 @@ BEGIN
             FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
             WHERE a.tenant_id = v_tenant_id AND a.state = 'leased'
             ORDER BY a.lease_expires_at, a.tenant_id, a.job_id, a.attempt_generation
-            FOR UPDATE OF a, j LIMIT 32
+            LIMIT 32
         LOOP
             v_recovery_job_ids := pg_catalog.array_append(v_recovery_job_ids, v_expired.job_id);
+        END LOOP;
+        -- The selected identities are now locked in the same job/generation
+        -- order as lease operations. Only after every retained row is locked
+        -- may the authoritative timestamp decide which ones have expired.
+        FOR v_expired IN
+            SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
+            FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
+            WHERE a.tenant_id = v_tenant_id AND a.job_id = ANY(v_recovery_job_ids)
+              AND a.state = 'leased'
+            ORDER BY a.tenant_id, a.job_id, a.attempt_generation
+            FOR UPDATE OF a, j
+        LOOP
+            NULL;
         END LOOP;
     END IF;
     v_now := pg_catalog.clock_timestamp();
@@ -1019,7 +1034,7 @@ BEGIN
         WHERE a.tenant_id = v_tenant_id AND a.job_id = ANY(v_recovery_job_ids)
           AND a.state = 'leased'
           AND a.lease_expires_at <= v_now
-        ORDER BY a.lease_expires_at, a.tenant_id, a.job_id, a.attempt_generation
+        ORDER BY a.tenant_id, a.job_id, a.attempt_generation
         FOR UPDATE OF a, j
     LOOP
         UPDATE %1$I.job_attempts SET state = 'expired', closed_at = v_now

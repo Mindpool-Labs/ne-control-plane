@@ -119,6 +119,26 @@ async fn independent_scoped_pool(schema: &str) -> PgPool {
         .expect("connect independent pool scoped to the migrated schema")
 }
 
+async fn independent_scoped_pool_with_application_name(
+    schema: &str,
+    application_name: &str,
+) -> PgPool {
+    let separator = if test_database_url().contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&format!(
+            "{}{}options%5Bsearch_path%5D={schema}&application_name={application_name}",
+            test_database_url(),
+            separator
+        ))
+        .await
+        .expect("connect named independent pool scoped to the migrated schema")
+}
+
 async fn drop_schema(pool: &PgPool, schema: &str) {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA \"{schema}\" CASCADE"
@@ -151,6 +171,34 @@ async fn wait_for_fleet_poll_lock(pool: &PgPool) {
     assert!(
         observed,
         "fleet poll did not reach the expected database lock barrier"
+    );
+}
+
+async fn wait_for_named_fleet_poll_lock(pool: &PgPool, application_name: &str) {
+    let mut observed = false;
+    for _ in 0..1_000 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND application_name = $1 \
+                   AND wait_event_type = 'Lock' \
+                   AND query LIKE 'SELECT cp_fleet_poll%' \
+             )",
+        )
+        .bind(application_name)
+        .fetch_one(pool)
+        .await
+        .expect("inspect named real fleet poll lock wait");
+        if waiting {
+            observed = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        observed,
+        "{application_name} fleet poll did not reach the expected database lock barrier"
     );
 }
 
@@ -3533,6 +3581,235 @@ async fn adapter_recovery_prioritizes_expired_attempt_over_32_lower_sorted_live_
         "only the expired higher-sorted job and attempt transition",
     );
     drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_operation_and_recovery_lock_shared_jobs_in_one_global_order() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) \
+         VALUES ('runner-b','tenant-a','active',1,1,NULL); \
+         INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) \
+         VALUES (decode(repeat('bc',32),'hex'),'runner-b','tenant-a','active',1,NULL); \
+         SET ROLE cp_control_plane_owner; \
+         INSERT INTO jobs VALUES \
+             ('tenant-a','job-a','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL), \
+             ('tenant-a','job-b','ne.test.job','v1',decode(repeat('44',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create two shared leased-job fixture");
+    let FleetStoreOutcome::Accepted(first) = store
+        .poll(
+            FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+            &contract_poll_for_process(
+                "550e8400-e29b-41d4-a716-446655440401",
+                1,
+                "550e8400-e29b-41d4-a716-446655440402",
+                None,
+            ),
+        )
+        .await
+        .expect("runner-a leases both shared jobs")
+    else {
+        unreachable!("runner-a receives two fixture leases")
+    };
+    assert_eq!(first.leases.len(), 2, "fixture has exactly two live leases");
+    let session_id = response_identifier(
+        serde_json::to_value(&first.session).expect("serialize operation session"),
+        "session_id",
+    );
+    let leases = serde_json::to_value(&first.leases).expect("serialize fixture leases");
+    let lease_a = response_identifier(
+        leases
+            .as_array()
+            .and_then(|values| values.iter().find(|value| value["job_id"] == "job-a"))
+            .expect("fixture response contains job-a")
+            .clone(),
+        "lease_id",
+    );
+    let lease_b = response_identifier(
+        leases
+            .as_array()
+            .and_then(|values| values.iter().find(|value| value["job_id"] == "job-b"))
+            .expect("fixture response contains job-b")
+            .clone(),
+        "lease_id",
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "SET ROLE cp_control_plane_owner; \
+         UPDATE job_attempts SET lease_expires_at = CASE job_id \
+             WHEN 'job-a' THEN clock_timestamp() + interval '2 hours' \
+             WHEN 'job-b' THEN clock_timestamp() + interval '1 hour' \
+         END \
+         WHERE job_id IN ('job-a', 'job-b'); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("make job-b the earliest recovery identity while both leases remain live");
+
+    // The test policy pauses runner-a while it evaluates job-b and recovery
+    // while it evaluates job-a. Runner-a therefore owns job-a before recovery
+    // can expose whether it locks job-b first. This is a database lock
+    // barrier, not time.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON SCHEMA \"{schema}\" TO cp_control_plane_owner; \
+         SET ROLE cp_control_plane_owner; \
+         CREATE FUNCTION cp_fleet_test_pause_operation_job_b(p_job_id TEXT) RETURNS BOOLEAN \
+         LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF current_setting('application_name', true) = 'fleet-operation' \
+              AND p_job_id = 'job-b' THEN \
+             PERFORM pg_catalog.pg_advisory_xact_lock(731607); \
+           ELSIF current_setting('application_name', true) = 'fleet-recovery' \
+              AND p_job_id = 'job-a' THEN \
+             PERFORM pg_catalog.pg_advisory_xact_lock(731608); \
+           END IF; \
+           RETURN true; \
+         END $$; \
+         ALTER TABLE job_attempts ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE job_attempts FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY cp_fleet_test_lock_order ON job_attempts FOR ALL TO PUBLIC \
+           USING (\"{schema}\".cp_fleet_test_pause_operation_job_b(job_id)) \
+           WITH CHECK (true); \
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("install deterministic operation-versus-recovery row barrier");
+
+    let mut advisory_holder = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect operation advisory barrier holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; \
+         SELECT pg_catalog.pg_advisory_xact_lock(731607)"
+    )))
+    .execute(&mut advisory_holder)
+    .await
+    .expect("hold deterministic operation advisory barrier");
+    let mut recovery_advisory_holder = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect recovery advisory barrier holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; \
+         SELECT pg_catalog.pg_advisory_xact_lock(731608)"
+    )))
+    .execute(&mut recovery_advisory_holder)
+    .await
+    .expect("hold deterministic recovery advisory barrier");
+    let operation_pool =
+        independent_scoped_pool_with_application_name(&schema, "fleet-operation").await;
+    sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&operation_pool)
+        .await
+        .expect("warm operation pool before the lock-order race");
+    let operation_store = PostgresFleetStore::new(operation_pool, settings());
+    let operation_request = lease_operation_poll_for_process(
+        "550e8400-e29b-41d4-a716-446655440401",
+        2,
+        "550e8400-e29b-41d4-a716-446655440403",
+        &session_id,
+        &format!(
+            "[{{\"job_id\":\"job-a\",\"lease_id\":\"{lease_a}\",\"attempt_generation\":1}}, \
+              {{\"job_id\":\"job-b\",\"lease_id\":\"{lease_b}\",\"attempt_generation\":1}}]"
+        ),
+        "[]",
+    );
+    let operation = tokio::spawn(async move {
+        operation_store
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+                &operation_request,
+            )
+            .await
+    });
+    wait_for_named_fleet_poll_lock(&pool, "fleet-operation").await;
+
+    let recovery_pool =
+        independent_scoped_pool_with_application_name(&schema, "fleet-recovery").await;
+    sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&recovery_pool)
+        .await
+        .expect("warm recovery pool before the lock-order race");
+    let recovery_store = PostgresFleetStore::new(recovery_pool, settings());
+    let recovery = tokio::spawn(async move {
+        recovery_store
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xbcu8; 32]),
+                &contract_poll_for_process(
+                    "550e8400-e29b-41d4-a716-446655440404",
+                    1,
+                    "550e8400-e29b-41d4-a716-446655440405",
+                    None,
+                ),
+            )
+            .await
+    });
+    wait_for_named_fleet_poll_lock(&pool, "fleet-recovery").await;
+
+    let mut recovery_lock_probe = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect recovery row-lock probe");
+    let recovery_locked_job_b = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_control_plane_owner; \
+         SELECT 1 FROM job_attempts WHERE job_id = 'job-b' FOR UPDATE NOWAIT"
+    )))
+    .execute(&mut recovery_lock_probe)
+    .await
+    .is_err();
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut recovery_lock_probe)
+        .await
+        .expect("release recovery row-lock probe");
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut advisory_holder)
+        .await
+        .expect("release operation advisory barrier into the lock-order race");
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut recovery_advisory_holder)
+        .await
+        .expect("release recovery advisory barrier into the lock-order race");
+
+    let operation_result = operation.await.expect("join operation poll");
+    let recovery_result = recovery.await.expect("join recovery poll");
+    let durable: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*)::BIGINT FROM job_attempts), \
+                (SELECT count(*)::BIGINT FROM job_attempts WHERE state = 'leased'), \
+                (SELECT count(*)::BIGINT FROM jobs WHERE state = 'leased'), \
+                (SELECT count(*)::BIGINT FROM runner_poll_receipts)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read post-race durable state");
+    drop_schema(&pool, &schema).await;
+
+    assert!(
+        !recovery_locked_job_b,
+        "recovery must not lock earlier-expiring job-b before job-a"
+    );
+    let FleetStoreOutcome::Accepted(operation_response) =
+        operation_result.expect("operation must not receive an ambiguous database result")
+    else {
+        unreachable!("operation poll is accepted")
+    };
+    let FleetStoreOutcome::Accepted(recovery_response) =
+        recovery_result.expect("recovery must not receive an ambiguous database result")
+    else {
+        unreachable!("recovery poll is accepted")
+    };
+    assert!(operation_response.leases.is_empty());
+    assert!(recovery_response.leases.is_empty());
+    assert_eq!(
+        durable,
+        (2, 2, 2, 3),
+        "the operation renews the two original attempts exactly once and recovery creates no duplicate mutation",
+    );
 }
 
 #[tokio::test]
