@@ -6,7 +6,7 @@ use cp_runner_svc::{
     MaintenanceResult, ValidatedFleetPoll,
 };
 use serde_json::{Map, Value};
-use sqlx::{PgPool, types::Json};
+use sqlx::{Acquire as _, PgPool, types::Json};
 
 /// Durable PostgreSQL-backed fleet lifecycle and lease store.
 #[derive(Clone, Debug)]
@@ -55,6 +55,12 @@ impl FleetPollStore for PostgresFleetStore {
         &self,
         limits: MaintenanceLimits,
     ) -> Result<MaintenanceResult, FleetStoreError> {
+        let mut connection = self.pool.acquire().await.map_err(database_failure)?;
+        let mut transaction = connection.begin().await.map_err(database_failure)?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = '5s'")
+            .execute(&mut *transaction)
+            .await
+            .map_err(database_failure)?;
         let result: Json<Value> = sqlx::query_scalar("SELECT cp_fleet_maintain($1, $2, $3, $4)")
             .bind(i32::try_from(limits.receipt_rows).map_err(|_| FleetStoreError::Internal)?)
             .bind(i32::try_from(limits.other_rows).map_err(|_| FleetStoreError::Internal)?)
@@ -64,11 +70,13 @@ impl FleetPollStore for PostgresFleetStore {
                     .stale_capacity_after_seconds()
                     .map_err(|_| FleetStoreError::Internal)?,
             )
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *transaction)
             .await
             .map_err(database_failure)?;
 
-        parse_maintenance_result(result.0)
+        let result = parse_maintenance_result(result.0)?;
+        transaction.commit().await.map_err(database_failure)?;
+        Ok(result)
     }
 }
 

@@ -2741,6 +2741,84 @@ async fn adapter_maintenance_uses_configured_retention_and_keeps_process_tombsto
     drop_schema(&pool, &schema).await;
 }
 
+/// The five-second maintenance statement budget must be set before the
+/// database call, so cancellation rolls back every deletion in that call.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_maintenance_statement_timeout_rolls_back_without_late_deletion() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON SCHEMA \"{schema}\" TO cp_control_plane_owner; \
+         SET ROLE cp_control_plane_owner; \
+         INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','550e8400-e29b-41d4-a716-446655440351',clock_timestamp()-interval '1 day',1,1,clock_timestamp()-interval '1 hour'); \
+         INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','550e8400-e29b-41d4-a716-446655440351','550e8400-e29b-41d4-a716-446655440352',1,1,clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 hour','closed'); \
+         INSERT INTO runner_poll_receipts VALUES \
+             ('tenant-a','runner-a','550e8400-e29b-41d4-a716-446655440351','550e8400-e29b-41d4-a716-446655440353',1,decode(repeat('a1',32),'hex'),'{{}}'::jsonb,clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 hour'); \
+         CREATE FUNCTION cp_fleet_test_pause_maintenance_delete() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_catalog.pg_sleep(6); RETURN OLD; END $$; \
+         CREATE TRIGGER cp_fleet_test_pause_maintenance_delete \
+         BEFORE DELETE ON runner_poll_receipts FOR EACH ROW \
+         EXECUTE FUNCTION cp_fleet_test_pause_maintenance_delete(); \
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("install a database-controlled maintenance timeout fixture");
+
+    let mut direct = pool
+        .begin()
+        .await
+        .expect("begin direct maintenance transaction");
+    sqlx::raw_sql("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *direct)
+        .await
+        .expect("set direct maintenance statement timeout");
+    let direct_error =
+        sqlx::query_scalar::<_, String>("SELECT cp_fleet_maintain(1, 1, 900, 30)::TEXT")
+            .fetch_one(&mut *direct)
+            .await
+            .expect_err("maintenance must exceed the statement timeout");
+    let sqlstate = match &direct_error {
+        sqlx::Error::Database(database_error) => database_error.code(),
+        _ => None,
+    };
+    assert_eq!(sqlstate.as_deref(), Some("57014"));
+    direct
+        .rollback()
+        .await
+        .expect("rollback direct timeout transaction");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*)::BIGINT FROM runner_poll_receipts")
+            .fetch_one(&pool)
+            .await
+            .expect("read receipt after direct timeout"),
+        1,
+        "direct statement cancellation leaves no deleted receipt"
+    );
+
+    assert_eq!(
+        store
+            .maintain(MaintenanceLimits {
+                receipt_rows: 1,
+                other_rows: 1,
+            })
+            .await,
+        Err(FleetStoreError::Unavailable),
+        "store sanitizes maintenance statement timeout"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*)::BIGINT FROM runner_poll_receipts")
+            .fetch_one(&pool)
+            .await
+            .expect("read receipt after store timeout"),
+        1,
+        "store timeout rolls back and cannot mutate later"
+    );
+    drop_schema(&pool, &schema).await;
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn adapter_postgresql_outage_is_sanitized_and_cannot_allocate_in_memory_work() {

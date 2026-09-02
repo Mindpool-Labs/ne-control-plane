@@ -1169,7 +1169,6 @@ DECLARE
     v_remaining_other INTEGER;
 BEGIN
     PERFORM pg_catalog.set_config('lock_timeout', '250ms', true);
-    PERFORM pg_catalog.set_config('statement_timeout', '5s', true);
     IF p_receipt_row_limit IS NULL
        OR p_other_row_limit IS NULL
        OR p_attempt_retention_seconds IS NULL

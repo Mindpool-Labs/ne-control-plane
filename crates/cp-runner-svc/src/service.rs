@@ -51,7 +51,7 @@ impl std::fmt::Debug for FleetPrincipal {
 pub struct MaintenanceLimits {
     /// Maximum receipt rows to delete in one run.
     pub receipt_rows: u32,
-    /// Maximum rows to delete for each non-receipt maintenance category.
+    /// Maximum total rows to delete across non-receipt maintenance categories.
     pub other_rows: u32,
 }
 
