@@ -144,23 +144,46 @@ fn parse_accepted_response(
         .get("replay_status")
         .and_then(Value::as_str)
         .is_some_and(|status| status == "fresh");
-    let expired_leases = match (is_fresh, object.remove("_expired_leases")) {
-        (true, Some(value)) => u8::try_from(
-            value
-                .as_u64()
-                .filter(|count| *count <= 32)
-                .ok_or(FleetStoreError::Internal)?,
+    let effects = if is_fresh {
+        FleetPollEffects::new(
+            required_bounded_u8(&mut object, "_assigned_leases", 16)?,
+            required_bounded_u8(&mut object, "_renewed_leases", 64)?,
+            required_bounded_u8(&mut object, "_released_leases", 64)?,
+            required_bounded_u8(&mut object, "_completed_leases", 64)?,
+            required_bounded_u8(&mut object, "_expired_leases", 32)?,
         )
-        .map_err(|_| FleetStoreError::Internal)?,
-        (false, None) => 0,
-        _ => return Err(FleetStoreError::Internal),
+    } else {
+        for key in [
+            "_assigned_leases",
+            "_renewed_leases",
+            "_released_leases",
+            "_completed_leases",
+            "_expired_leases",
+        ] {
+            if object.remove(key).is_some() {
+                return Err(FleetStoreError::Internal);
+            }
+        }
+        FleetPollEffects::default()
     };
     let response =
         serde_json::from_value(Value::Object(object)).map_err(|_| FleetStoreError::Internal)?;
-    Ok(FleetPollSuccess::with_effects(
-        response,
-        FleetPollEffects::with_expired_leases(expired_leases),
-    ))
+    Ok(FleetPollSuccess::with_effects(response, effects))
+}
+
+fn required_bounded_u8(
+    object: &mut Map<String, Value>,
+    key: &str,
+    maximum: u64,
+) -> Result<u8, FleetStoreError> {
+    u8::try_from(
+        object
+            .remove(key)
+            .and_then(|value| value.as_u64())
+            .filter(|count| *count <= maximum)
+            .ok_or(FleetStoreError::Internal)?,
+    )
+    .map_err(|_| FleetStoreError::Internal)
 }
 
 fn parse_maintenance_result(result: Value) -> Result<MaintenanceResult, FleetStoreError> {
@@ -208,6 +231,10 @@ mod tests {
     fn malformed_private_expiry_effect_is_an_internal_store_fault() {
         let result = json!({
             "status": "accepted",
+            "_assigned_leases": 0,
+            "_renewed_leases": 0,
+            "_released_leases": 0,
+            "_completed_leases": 0,
             "_expired_leases": "not-a-count",
             "protocol_version": 1,
             "session": {
@@ -229,14 +256,19 @@ mod tests {
     }
 
     #[test]
-    fn private_expiry_effect_is_bounded_fresh_only_and_not_protocol_json() {
-        for (replay_status, private_count, expected) in [
-            ("fresh", Some(0_u64), 0_u8),
-            ("fresh", Some(7_u64), 7_u8),
-            ("replayed", None, 0_u8),
+    fn private_effects_are_bounded_fresh_only_and_not_protocol_json() {
+        for (replay_status, effects) in [
+            ("fresh", Some((0_u8, 0_u8, 0_u8, 0_u8, 0_u8))),
+            ("fresh", Some((2_u8, 3_u8, 4_u8, 5_u8, 7_u8))),
+            ("replayed", None),
         ] {
             let mut result = json!({
                 "status": "accepted",
+                "_assigned_leases": 0,
+                "_renewed_leases": 0,
+                "_released_leases": 0,
+                "_completed_leases": 0,
+                "_expired_leases": 0,
                 "protocol_version": 1,
                 "session": {
                     "session_id": "550e8400-e29b-41d4-a716-446655440002",
@@ -249,48 +281,89 @@ mod tests {
                 "replay_status": replay_status,
                 "leases": []
             });
-            if let Some(private_count) = private_count {
-                result
-                    .as_object_mut()
-                    .expect("test response is an object")
-                    .insert("_expired_leases".to_owned(), json!(private_count));
+            if let Some((assigned, renewed, released, completed, expired)) = effects {
+                let object = result.as_object_mut().expect("test response is an object");
+                object.insert("_assigned_leases".to_owned(), json!(assigned));
+                object.insert("_renewed_leases".to_owned(), json!(renewed));
+                object.insert("_released_leases".to_owned(), json!(released));
+                object.insert("_completed_leases".to_owned(), json!(completed));
+                object.insert("_expired_leases".to_owned(), json!(expired));
+            } else {
+                for key in [
+                    "_assigned_leases",
+                    "_renewed_leases",
+                    "_released_leases",
+                    "_completed_leases",
+                    "_expired_leases",
+                ] {
+                    result
+                        .as_object_mut()
+                        .expect("test response is an object")
+                        .remove(key);
+                }
             }
             let FleetStoreOutcome::Accepted(success) =
                 parse_poll_outcome(result, 5_000).expect("private result parses")
             else {
                 unreachable!("fixture is accepted")
             };
-            assert_eq!(success.effects().expired_leases(), expected);
-            assert!(
-                serde_json::to_value(success)
-                    .expect("protocol serialization succeeds")
-                    .get("_expired_leases")
-                    .is_none()
-            );
+            let expected = effects.unwrap_or((0, 0, 0, 0, 0));
+            assert_eq!(success.effects().assigned_leases(), expected.0);
+            assert_eq!(success.effects().renewed_leases(), expected.1);
+            assert_eq!(success.effects().released_leases(), expected.2);
+            assert_eq!(success.effects().completed_leases(), expected.3);
+            assert_eq!(success.effects().expired_leases(), expected.4);
+            let protocol = serde_json::to_value(success).expect("protocol serialization succeeds");
+            for key in [
+                "_assigned_leases",
+                "_renewed_leases",
+                "_released_leases",
+                "_completed_leases",
+                "_expired_leases",
+            ] {
+                assert!(protocol.get(key).is_none(), "{key} stays private");
+            }
         }
     }
 
     #[test]
-    fn overflow_private_expiry_effect_is_an_internal_store_fault() {
-        let result = json!({
-            "status": "accepted",
-            "_expired_leases": 33,
-            "protocol_version": 1,
-            "session": {
-                "session_id": "550e8400-e29b-41d4-a716-446655440002",
-                "generation": 1
-            },
-            "request_id": "550e8400-e29b-41d4-a716-446655440001",
-            "accepted_sequence": 1,
-            "server_time_unix_ms": 1_700_000_010_000_i64,
-            "poll_after_ms": 5_000,
-            "replay_status": "fresh",
-            "leases": []
-        });
+    fn overflow_private_effect_is_an_internal_store_fault() {
+        for (key, overflow) in [
+            ("_assigned_leases", 17_u64),
+            ("_renewed_leases", 65_u64),
+            ("_released_leases", 65_u64),
+            ("_completed_leases", 65_u64),
+            ("_expired_leases", 33_u64),
+        ] {
+            let mut result = json!({
+                "status": "accepted",
+                "_assigned_leases": 0,
+                "_renewed_leases": 0,
+                "_released_leases": 0,
+                "_completed_leases": 0,
+                "_expired_leases": 0,
+                "protocol_version": 1,
+                "session": {
+                    "session_id": "550e8400-e29b-41d4-a716-446655440002",
+                    "generation": 1
+                },
+                "request_id": "550e8400-e29b-41d4-a716-446655440001",
+                "accepted_sequence": 1,
+                "server_time_unix_ms": 1_700_000_010_000_i64,
+                "poll_after_ms": 5_000,
+                "replay_status": "fresh",
+                "leases": []
+            });
+            result
+                .as_object_mut()
+                .expect("test response is an object")
+                .insert(key.to_owned(), json!(overflow));
 
-        assert_eq!(
-            parse_poll_outcome(result, 5_000),
-            Err(FleetStoreError::Internal)
-        );
+            assert_eq!(
+                parse_poll_outcome(result, 5_000),
+                Err(FleetStoreError::Internal),
+                "{key} overflow must fail closed"
+            );
+        }
     }
 }

@@ -76,7 +76,7 @@ pub async fn run(config: AdminConfig) -> Result<()> {
                 runner_id,
             } => reported_runner(
                 store
-                    .drain_runner(&runner(&runner_id)?, now)
+                    .drain_runner(&tenant(&tenant_id)?, &runner(&runner_id)?, now)
                     .await
                     .map_err(store_error),
                 &tenant_id,

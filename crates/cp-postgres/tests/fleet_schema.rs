@@ -2169,37 +2169,74 @@ async fn maintenance_is_bounded_child_first_and_retains_tombstones_and_live_tena
          ('tenant-b','live-b','00000000-0000-4000-8000-000000000156','runner-b','00000000-0000-4000-8000-000000000173',1,clock_timestamp(),clock_timestamp()+interval '1 day','leased',NULL,NULL,NULL,NULL); \
          RESET ROLE"
     )).await.unwrap();
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
+    let mut maintenance = pool.acquire().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut *maintenance)
     .await
     .unwrap();
     let first: String = sqlx::query_scalar("SELECT cp_fleet_maintain(1,1,600,1)::TEXT")
-        .fetch_one(&pool)
+        .fetch_one(&mut *maintenance)
         .await
         .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
     assert!(first.contains("\"receipts_deleted\": 1"));
     assert!(first.contains("\"attempts_deleted\": 1"));
-    assert!(first.contains("\"jobs_deleted\": 1"));
-    assert!(first.contains("\"sessions_deleted\": 1"));
+    assert!(first.contains("\"jobs_deleted\": 0"));
+    assert!(first.contains("\"sessions_deleted\": 0"));
     let expired_receipts: i64 = sqlx::query_scalar(
         "SELECT count(*)::BIGINT FROM runner_poll_receipts WHERE expires_at <= clock_timestamp()",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *maintenance)
     .await
     .unwrap();
     assert_eq!(
         expired_receipts, 1,
         "receipt limit leaves one expired receipt"
     );
+    let cleanup_children_after_first: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id='cleanup-a'), \
+                (SELECT count(*)::BIGINT FROM jobs WHERE job_id='cleanup-a'), \
+                (SELECT count(*)::BIGINT FROM runner_sessions WHERE session_id='00000000-0000-4000-8000-000000000152')",
+    )
+    .fetch_one(&mut *maintenance)
+    .await
+    .unwrap();
+    assert_eq!(cleanup_children_after_first, (0, 1, 1));
+    sqlx::raw_sql("SET ROLE cp_server_runtime")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+    let second: String = sqlx::query_scalar("SELECT cp_fleet_maintain(1,1,600,1)::TEXT")
+        .fetch_one(&mut *maintenance)
+        .await
+        .unwrap();
+    let third: String = sqlx::query_scalar("SELECT cp_fleet_maintain(10,1,600,1)::TEXT")
+        .fetch_one(&mut *maintenance)
+        .await
+        .unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+    assert!(second.contains("\"receipts_deleted\": 1"));
+    assert!(second.contains("\"attempts_deleted\": 0"));
+    assert!(second.contains("\"jobs_deleted\": 1"));
+    assert!(second.contains("\"sessions_deleted\": 0"));
+    assert!(third.contains("\"receipts_deleted\": 0"));
+    assert!(third.contains("\"attempts_deleted\": 0"));
+    assert!(third.contains("\"jobs_deleted\": 0"));
+    assert!(third.contains("\"sessions_deleted\": 1"));
     let cleanup_children: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id='cleanup-a'), \
                 (SELECT count(*)::BIGINT FROM jobs WHERE job_id='cleanup-a'), \
                 (SELECT count(*)::BIGINT FROM runner_sessions WHERE session_id='00000000-0000-4000-8000-000000000152')",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *maintenance)
     .await
     .unwrap();
     assert_eq!(cleanup_children, (0, 0, 0));
@@ -2207,7 +2244,7 @@ async fn maintenance_is_bounded_child_first_and_retains_tombstones_and_live_tena
         "SELECT first_session_generation,last_session_generation,closed_at IS NOT NULL \
          FROM runner_process_instances WHERE process_instance_id='00000000-0000-4000-8000-000000000151'",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *maintenance)
     .await
     .unwrap();
     assert_eq!(tombstone, (4, 6, true));
@@ -2218,29 +2255,155 @@ async fn maintenance_is_bounded_child_first_and_retains_tombstones_and_live_tena
              (SELECT count(*)::BIGINT FROM runner_sessions WHERE session_id='00000000-0000-4000-8000-000000000154' AND closed_at IS NULL), \
              (SELECT count(*)::BIGINT FROM runner_sessions WHERE session_id='00000000-0000-4000-8000-000000000156' AND closed_at IS NULL)",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *maintenance)
     .await
     .unwrap();
     assert_eq!(live_rows, (1, 1, 1, 1));
-    raw(&pool, "SET ROLE cp_server_runtime".to_owned())
-        .await
-        .unwrap();
-    let second: String = sqlx::query_scalar("SELECT cp_fleet_maintain(10,10,600,1)::TEXT")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
-    assert!(second.contains("\"receipts_deleted\": 1"));
     let tombstone_count: i64 = sqlx::query_scalar(
         "SELECT count(*)::BIGINT FROM runner_process_instances WHERE closed_at IS NOT NULL",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *maintenance)
     .await
     .unwrap();
     assert_eq!(
         tombstone_count, 1,
         "maintenance never deletes process tombstones"
     );
+    drop(maintenance);
+    drop_schema(&pool, &schema).await;
+}
+
+/// Two production-role maintenance sessions must divide locked receipt work
+/// without exceeding either call's independent deletion budgets.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn concurrent_maintenance_skips_locked_rows_and_keeps_shared_child_budget() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000401',clock_timestamp()-interval '3 days',1,1,clock_timestamp()-interval '2 days'); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a','runner-a','00000000-0000-4000-8000-000000000401','00000000-0000-4000-8000-000000000402',1,1,clock_timestamp()-interval '3 days',clock_timestamp()-interval '2 days','closed'); \
+             INSERT INTO runner_poll_receipts \
+             SELECT 'tenant-a','runner-a','00000000-0000-4000-8000-000000000401', \
+                    ('00000000-0000-4000-8000-' || lpad(value::TEXT,12,'0'))::UUID, \
+                    value,decode(repeat('a1',32),'hex'),'{{}}'::jsonb,clock_timestamp()-interval '3 days',clock_timestamp()-interval '2 days' \
+             FROM generate_series(1,4) value; \
+             INSERT INTO jobs VALUES ('tenant-a','maintenance-child-first','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp()-interval '3 days',1,'dead_letter',clock_timestamp()-interval '2 days'); \
+             INSERT INTO job_attempts VALUES ('tenant-a','maintenance-child-first','00000000-0000-4000-8000-000000000402','runner-a','00000000-0000-4000-8000-000000000403',1,clock_timestamp()-interval '3 days',clock_timestamp()-interval '2 days','expired',clock_timestamp()-interval '2 days',NULL,NULL,NULL); \
+             RESET ROLE; \
+             CREATE FUNCTION maintenance_receipt_delete_pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(0.25); RETURN OLD; END $$; \
+             CREATE TRIGGER maintenance_receipt_delete_pause BEFORE DELETE ON runner_poll_receipts FOR EACH ROW EXECUTE FUNCTION maintenance_receipt_delete_pause()"
+        ),
+    )
+    .await
+    .unwrap();
+
+    let database_url = test_database_url();
+    let separator = if database_url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{database_url}{separator}options%5Bsearch_path%5D={schema}");
+    let mut first = PgConnection::connect(&scoped_url)
+        .await
+        .expect("connect first maintenance instance");
+    let mut second = PgConnection::connect(&scoped_url)
+        .await
+        .expect("connect second maintenance instance");
+    sqlx::raw_sql("SET ROLE cp_server_runtime; SET application_name = 'maintenance-first'")
+        .execute(&mut first)
+        .await
+        .expect("configure first production maintenance instance");
+    sqlx::raw_sql("SET ROLE cp_server_runtime; SET application_name = 'maintenance-second'")
+        .execute(&mut second)
+        .await
+        .expect("configure second production maintenance instance");
+
+    let first_task = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>("SELECT cp_fleet_maintain(2,3,600,1)::TEXT")
+            .fetch_one(&mut first)
+            .await
+    });
+    let mut first_has_locked_receipts = false;
+    for _ in 0..100 {
+        let sleeping: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'maintenance-first' AND wait_event_type = 'Timeout')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("observe first receipt deletion pause");
+        if sleeping {
+            first_has_locked_receipts = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        first_has_locked_receipts,
+        "first instance locked receipt victims"
+    );
+    let second_task = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>("SELECT cp_fleet_maintain(2,3,600,1)::TEXT")
+            .fetch_one(&mut second)
+            .await
+    });
+    let first: serde_json::Value = serde_json::from_str(
+        &first_task
+            .await
+            .expect("join first maintenance instance")
+            .expect("first maintenance result"),
+    )
+    .expect("first maintenance result is JSON");
+    let second: serde_json::Value = serde_json::from_str(
+        &second_task
+            .await
+            .expect("join second maintenance instance")
+            .expect("second maintenance result"),
+    )
+    .expect("second maintenance result is JSON");
+    for result in [&first, &second] {
+        assert_eq!(result["receipts_deleted"], 2);
+        let other_deleted = result["attempts_deleted"].as_i64().unwrap()
+            + result["jobs_deleted"].as_i64().unwrap()
+            + result["sessions_deleted"].as_i64().unwrap();
+        assert!(other_deleted <= 3, "one call shares its non-receipt budget");
+    }
+    let total_deleted = first["receipts_deleted"].as_i64().unwrap()
+        + second["receipts_deleted"].as_i64().unwrap()
+        + first["attempts_deleted"].as_i64().unwrap()
+        + first["jobs_deleted"].as_i64().unwrap()
+        + first["sessions_deleted"].as_i64().unwrap()
+        + second["attempts_deleted"].as_i64().unwrap()
+        + second["jobs_deleted"].as_i64().unwrap()
+        + second["sessions_deleted"].as_i64().unwrap();
+    assert!(
+        total_deleted <= 10,
+        "two calls never exceed their combined limits"
+    );
+    let referentially_valid: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS ( \
+             SELECT 1 FROM job_attempts a \
+             LEFT JOIN jobs j ON (j.tenant_id, j.job_id) = (a.tenant_id, a.job_id) \
+             LEFT JOIN runner_sessions s ON (s.tenant_id, s.runner_id, s.session_id) = (a.tenant_id, a.runner_id, a.session_id) \
+             WHERE j.job_id IS NULL OR s.session_id IS NULL \
+         )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check child-first maintenance state");
+    assert!(
+        referentially_valid,
+        "maintenance leaves no orphaned children"
+    );
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM runner_process_instances WHERE closed_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count process tombstones");
+    assert_eq!(tombstones, 1, "maintenance retains process tombstones");
     drop_schema(&pool, &schema).await;
 }
 
@@ -2272,6 +2435,10 @@ async fn poll_recovers_only_the_first_32_expired_attempts_in_stable_order() {
         .await
         .unwrap();
     let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["_assigned_leases"], 0);
+    assert_eq!(first["_renewed_leases"], 0);
+    assert_eq!(first["_released_leases"], 0);
+    assert_eq!(first["_completed_leases"], 0);
     assert_eq!(first["_expired_leases"], 32);
     raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
     let receipt: serde_json::Value =
@@ -2280,10 +2447,15 @@ async fn poll_recovers_only_the_first_32_expired_attempts_in_stable_order() {
             .await
             .unwrap();
     let mut public_first = first.clone();
-    public_first
-        .as_object_mut()
-        .unwrap()
-        .remove("_expired_leases");
+    for key in [
+        "_assigned_leases",
+        "_renewed_leases",
+        "_released_leases",
+        "_completed_leases",
+        "_expired_leases",
+    ] {
+        public_first.as_object_mut().unwrap().remove(key);
+    }
     assert_eq!(public_first, receipt);
     raw(&pool, "SET ROLE cp_server_runtime".to_owned())
         .await
@@ -2293,7 +2465,15 @@ async fn poll_recovers_only_the_first_32_expired_attempts_in_stable_order() {
         .await
         .unwrap();
     let replay: serde_json::Value = serde_json::from_str(&replay).unwrap();
-    assert!(replay.get("_expired_leases").is_none());
+    for key in [
+        "_assigned_leases",
+        "_renewed_leases",
+        "_released_leases",
+        "_completed_leases",
+        "_expired_leases",
+    ] {
+        assert!(replay.get(key).is_none());
+    }
     raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
     let expired: i64 =
         sqlx::query_scalar("SELECT count(*)::BIGINT FROM job_attempts WHERE state = 'expired'")

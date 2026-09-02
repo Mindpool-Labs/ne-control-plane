@@ -471,13 +471,13 @@ async fn successful_replay_classes_cross_the_fleet_http_boundary_unchanged() {
 }
 
 #[tokio::test]
-async fn private_expiry_effect_never_reaches_the_fleet_protocol_body() {
+async fn private_fresh_effects_never_reach_the_fleet_protocol_body() {
     let app = app_with_store(
         Arc::new(LifecycleStore {
             active: Arc::new(AtomicBool::new(true)),
             outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::with_effects(
                 accepted_response(FleetReplayStatus::Fresh),
-                FleetPollEffects::with_expired_leases(7),
+                FleetPollEffects::new(2, 3, 4, 5, 7),
             )),
         }),
         AuthMode::MutualTls,
@@ -488,17 +488,25 @@ async fn private_expiry_effect_never_reaches_the_fleet_protocol_body() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response["replay_status"], "fresh");
-    assert!(response.get("_expired_leases").is_none());
+    for key in [
+        "_assigned_leases",
+        "_renewed_leases",
+        "_released_leases",
+        "_completed_leases",
+        "_expired_leases",
+    ] {
+        assert!(response.get(key).is_none(), "{key} remains private");
+    }
 }
 
 #[tokio::test]
-async fn fresh_expiry_effect_reaches_only_the_private_observation() {
+async fn fresh_effects_reach_only_the_private_observation() {
     let app = app_with_store(
         Arc::new(LifecycleStore {
             active: Arc::new(AtomicBool::new(true)),
             outcome: FleetStoreOutcome::Accepted(FleetPollSuccess::with_effects(
                 accepted_response(FleetReplayStatus::Fresh),
-                FleetPollEffects::with_expired_leases(7),
+                FleetPollEffects::new(2, 3, 4, 5, 7),
             )),
         }),
         AuthMode::MutualTls,
@@ -515,6 +523,7 @@ async fn fresh_expiry_effect_reaches_only_the_private_observation() {
         .copied()
         .expect("fresh response has private observation");
 
+    assert_eq!(observation.operations().counts(), (2, 3, 4, 5));
     assert_eq!(observation.operations().expired_leases(), 7);
 }
 

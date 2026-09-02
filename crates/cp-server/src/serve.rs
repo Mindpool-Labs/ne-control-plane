@@ -32,7 +32,7 @@ use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
     task::JoinSet,
-    time::{sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, sleep, timeout},
 };
 use zeroize::Zeroizing;
 
@@ -50,6 +50,8 @@ const MAINTENANCE_LIMITS: MaintenanceLimits = MaintenanceLimits {
     receipt_rows: 10_000,
     other_rows: 1_000,
 };
+
+type ServeTask = tokio::task::JoinHandle<Result<()>>;
 
 /// Start the production API and the separate aggregate probe listener.
 ///
@@ -132,40 +134,60 @@ pub async fn serve(config: ServeConfig) -> Result<()> {
         .map_err(|_| anyhow!("probe listener was unavailable"))?;
 
     let readiness = Readiness::default();
-    let transit_ready = transit.readiness_check().await.is_ok();
-    readiness.publish_components(ComponentReadiness::all().with(Component::Transit, transit_ready));
+    // Transit must never delay the fleet listener. The background checker owns
+    // its first remote call and publishes the result after listeners start.
+    readiness.publish_components(ComponentReadiness::all().with(Component::Transit, false));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let api = tokio::spawn(serve_mtls(
-        api_listener,
-        tls,
-        app,
-        wait_for_shutdown(shutdown_rx.clone()),
-        config.shutdown_drain_timeout,
-        config.connection_limit,
-        config.request_timeout,
-    ));
-    let probes = tokio::spawn(serve_probes_with_metrics(
-        probe_listener,
-        readiness.clone(),
-        metrics.clone(),
-        wait_for_shutdown(shutdown_rx.clone()),
-    ));
-    let checker = tokio::spawn(async move {
-        tokio::join!(
-            readiness_checker(
-                readiness,
-                store,
-                transit,
-                config.readiness_interval,
-                shutdown_rx.clone(),
-            ),
-            maintenance_loop(fleet_store, metrics, shutdown_rx),
-        );
-        Ok(())
-    });
+    let (api, probes, checker) = spawn_serve_tasks(
+        serve_mtls(
+            api_listener,
+            tls,
+            app,
+            wait_for_shutdown(shutdown_rx.clone()),
+            config.shutdown_drain_timeout,
+            config.connection_limit,
+            config.request_timeout,
+        ),
+        serve_probes_with_metrics(
+            probe_listener,
+            readiness.clone(),
+            metrics.clone(),
+            wait_for_shutdown(shutdown_rx.clone()),
+        ),
+        async move {
+            tokio::join!(
+                readiness_checker(
+                    readiness,
+                    store,
+                    transit,
+                    config.readiness_interval,
+                    shutdown_rx.clone(),
+                ),
+                maintenance_loop(fleet_store, metrics, shutdown_rx),
+            );
+            Ok(())
+        },
+    );
 
     supervise(shutdown_signal(), shutdown_tx, api, probes, checker).await
+}
+
+fn spawn_serve_tasks<Api, Probes, Checker>(
+    api: Api,
+    probes: Probes,
+    checker: Checker,
+) -> (ServeTask, ServeTask, ServeTask)
+where
+    Api: Future<Output = Result<()>> + Send + 'static,
+    Probes: Future<Output = Result<()>> + Send + 'static,
+    Checker: Future<Output = Result<()>> + Send + 'static,
+{
+    (
+        tokio::spawn(api),
+        tokio::spawn(probes),
+        tokio::spawn(checker),
+    )
 }
 
 /// Build the production API routes from fully assembled state.
@@ -314,8 +336,16 @@ fn apply_request_limits_with_fleet_metrics(
     request_timeout: Duration,
     metrics: Arc<FleetMetrics>,
 ) -> Router {
-    apply_request_limits(app, concurrency_limit, request_timeout)
-        .layer(from_fn_with_state(metrics, record_fleet_poll))
+    app.layer(from_fn_with_state(
+        FleetRequestLimits {
+            limits: RequestLimits {
+                permits: Arc::new(Semaphore::new(concurrency_limit)),
+                request_timeout,
+            },
+            metrics,
+        },
+        enforce_request_limits_with_fleet_metrics,
+    ))
 }
 
 #[derive(Clone)]
@@ -324,11 +354,45 @@ struct RequestLimits {
     request_timeout: Duration,
 }
 
+#[derive(Clone)]
+struct FleetRequestLimits {
+    limits: RequestLimits,
+    metrics: Arc<FleetMetrics>,
+}
+
 async fn enforce_request_limits(
     State(limits): State<RequestLimits>,
     request: Request,
     next: Next,
 ) -> Response {
+    enforce_request_limits_inner(&limits, request, next).await
+}
+
+async fn enforce_request_limits_with_fleet_metrics(
+    State(state): State<FleetRequestLimits>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_fleet_poll = request.uri().path() == "/v1/fleet/poll";
+    let started = std::time::Instant::now();
+    let response = enforce_request_limits_inner(&state.limits, request, next).await;
+    if is_fleet_poll
+        && let Some(outcome) = response
+            .extensions()
+            .get::<cp_api::fleet::FleetPollObservation>()
+            .copied()
+    {
+        let _ = state.metrics.record_observation(outcome, started.elapsed());
+    }
+    response
+}
+
+async fn enforce_request_limits_inner(
+    limits: &RequestLimits,
+    request: Request,
+    next: Next,
+) -> Response {
+    let is_fleet_poll = request.uri().path() == "/v1/fleet/poll";
     match timeout(limits.request_timeout, async {
         let permit = limits.permits.acquire().await.map_err(|_| ())?;
         let response = next.run(request).await;
@@ -339,27 +403,9 @@ async fn enforce_request_limits(
     {
         Ok(Ok(response)) => response,
         Ok(Err(())) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) if is_fleet_poll => cp_api::fleet::FleetHttpError::Internal.into_response(),
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }
-}
-
-async fn record_fleet_poll(
-    State(metrics): State<Arc<FleetMetrics>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let is_fleet_poll = request.uri().path() == "/v1/fleet/poll";
-    let started = std::time::Instant::now();
-    let response = next.run(request).await;
-    if is_fleet_poll
-        && let Some(outcome) = response
-            .extensions()
-            .get::<cp_api::fleet::FleetPollObservation>()
-            .copied()
-    {
-        let _ = metrics.record_observation(outcome, started.elapsed());
-    }
-    response
 }
 
 /// Serve one mTLS-protected API listener until shutdown and drain connections.
@@ -526,10 +572,12 @@ async fn maintenance_loop(
     metrics: Arc<FleetMetrics>,
     shutdown: watch::Receiver<bool>,
 ) {
+    let mut cadence = interval_at(Instant::now() + MAINTENANCE_INTERVAL, MAINTENANCE_INTERVAL);
+    cadence.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             () = wait_for_shutdown(shutdown.clone()) => return,
-            () = sleep(MAINTENANCE_INTERVAL) => {},
+            _ = cadence.tick() => {},
         }
         for _ in 0..MAINTENANCE_BATCHES {
             let outcome = tokio::select! {
@@ -684,8 +732,8 @@ mod tests {
 
     use super::{
         apply_request_limits, apply_request_limits_with_fleet_metrics, development_state,
-        maintenance_loop, postgres_pool_options, run_readiness_cycle, sqlx_startup_error_class,
-        supervise,
+        maintenance_loop, postgres_pool_options, run_readiness_cycle, spawn_serve_tasks,
+        sqlx_startup_error_class, supervise,
     };
     use crate::{Cli, Readiness};
     use clap::Parser as _;
@@ -787,6 +835,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// This exercises the production task-spawn boundary with a pending first
+    /// Transit check. Both listener accept loops become active before that
+    /// checker can resolve.
+    #[tokio::test]
+    async fn serve_start_spawns_listener_accept_loops_before_pending_transit_check() {
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind API listener");
+        let api_address = api_listener.local_addr().expect("read API address");
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe listener");
+        let probe_address = probe_listener.local_addr().expect("read probe address");
+        let api_started = Arc::new(Notify::new());
+        let probes_started = Arc::new(Notify::new());
+        let transit_started = Arc::new(Notify::new());
+        let api_wait = Arc::clone(&api_started).notified_owned();
+        let probes_wait = Arc::clone(&probes_started).notified_owned();
+        let transit_wait = Arc::clone(&transit_started).notified_owned();
+
+        let (api, probes, checker) = spawn_serve_tasks(
+            async move {
+                api_started.notify_one();
+                let _ = api_listener.accept().await.expect("accept API connection");
+                Ok(())
+            },
+            async move {
+                probes_started.notify_one();
+                let _ = probe_listener
+                    .accept()
+                    .await
+                    .expect("accept probe connection");
+                Ok(())
+            },
+            async move {
+                transit_started.notify_one();
+                pending::<()>().await;
+                Ok(())
+            },
+        );
+
+        timeout(Duration::from_secs(1), transit_wait)
+            .await
+            .expect("first Transit check begins and remains pending");
+        timeout(Duration::from_secs(1), api_wait)
+            .await
+            .expect("API accept loop starts despite pending Transit");
+        timeout(Duration::from_secs(1), probes_wait)
+            .await
+            .expect("probe accept loop starts despite pending Transit");
+        let _api_connection = tokio::net::TcpStream::connect(api_address)
+            .await
+            .expect("API listener accepts while Transit is pending");
+        let _probe_connection = tokio::net::TcpStream::connect(probe_address)
+            .await
+            .expect("probe listener accepts while Transit is pending");
+        api.await
+            .expect("API task joins")
+            .expect("API loop succeeds");
+        probes
+            .await
+            .expect("probe task joins")
+            .expect("probe loop succeeds");
+        checker.abort();
+        let _ = checker.await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -996,6 +1111,47 @@ mod tests {
         task.await.expect("maintenance task must not panic");
     }
 
+    /// A statement-timeout-length maintenance batch must retain the original
+    /// 60-second cadence and cannot create a delayed or repeated tick.
+    #[tokio::test(start_paused = true)]
+    async fn long_maintenance_batch_keeps_anchored_cadence_without_missed_tick_burst() {
+        let started = Arc::new(Notify::new());
+        let started_for_wait = Arc::clone(&started);
+        let started_wait = started_for_wait.notified();
+        let store = Arc::new(ScriptedMaintenanceStore::new(
+            [MaintenanceStep::Pending(started)],
+            MaintenanceResult::default(),
+        ));
+        let metrics = Arc::new(crate::FleetMetrics::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(maintenance_loop(store.clone(), metrics, shutdown_rx));
+        tokio::task::yield_now().await;
+
+        advance(Duration::from_secs(60)).await;
+        started_wait.await;
+        advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            store.calls.load(Ordering::SeqCst),
+            1,
+            "the timed-out batch starts no replacement work"
+        );
+
+        advance(Duration::from_secs(54)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            store.calls.load(Ordering::SeqCst),
+            5,
+            "the following cycle remains anchored at 120 seconds"
+        );
+
+        shutdown_tx.send(true).expect("maintenance receiver exists");
+        task.await.expect("maintenance task must not panic");
+    }
+
     /// This catches status-based fleet instrumentation: the route-owned typed
     /// outcome is authoritative even if an intermediary response has status 200.
     #[tokio::test]
@@ -1075,6 +1231,72 @@ mod tests {
             .await
             .expect("first task must not panic")
             .expect("router must remain infallible");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_timeout_is_a_typed_internal_outcome_for_metrics() {
+        let metrics = Arc::new(crate::FleetMetrics::default());
+        let app = apply_request_limits_with_fleet_metrics(
+            Router::new().route(
+                "/v1/fleet/poll",
+                post(|| async { pending::<axum::response::Response>().await }),
+            ),
+            1,
+            Duration::from_millis(1),
+            metrics.clone(),
+        );
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/fleet/poll")
+            .body(Body::empty())
+            .expect("request is valid");
+        let task = tokio::spawn(app.oneshot(request));
+        tokio::task::yield_now().await;
+        advance(Duration::from_millis(1)).await;
+        let response = task
+            .await
+            .expect("timeout task must not panic")
+            .expect("router is infallible");
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<FleetPollObservation>()
+                .copied()
+                .expect("fleet timeout has typed observation")
+                .outcome(),
+            FleetPollOutcome::FailedInternal
+        );
+        assert!(metrics.render().contains("cp_fleet_polls_failed_total 1\n"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_metrics_limit_keeps_non_fleet_timeout_as_request_timeout() {
+        let metrics = Arc::new(crate::FleetMetrics::default());
+        let app = apply_request_limits_with_fleet_metrics(
+            Router::new().route(
+                "/healthz",
+                get(|| async { pending::<axum::response::Response>().await }),
+            ),
+            1,
+            Duration::from_millis(1),
+            metrics.clone(),
+        );
+        let request = Request::builder()
+            .uri("/healthz")
+            .body(Body::empty())
+            .expect("request is valid");
+        let task = tokio::spawn(app.oneshot(request));
+        tokio::task::yield_now().await;
+        advance(Duration::from_millis(1)).await;
+        let response = task
+            .await
+            .expect("timeout task must not panic")
+            .expect("router is infallible");
+
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(metrics.render().contains("cp_fleet_polls_failed_total 0\n"));
     }
 
     /// A development restart must recreate—not reuse—the in-memory durable

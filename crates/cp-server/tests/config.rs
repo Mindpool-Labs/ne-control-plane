@@ -265,6 +265,32 @@ fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
     }
 }
 
+/// Administrative tenant text is validated while converting the CLI, before
+/// the command can read a database URL, open a connection, or report success.
+#[test]
+fn administrative_config_rejects_control_character_tenant_text_before_execution() {
+    for tenant_id in ["tenant\nnext", "tenant\u{1}control"] {
+        let result = Cli::try_parse_from([
+            "cp-server",
+            "runner",
+            "drain",
+            "--admin-database-url-file",
+            "/path-that-must-not-be-read",
+            "--tenant-id",
+            tenant_id,
+            "--runner-id",
+            "runner-1",
+        ])
+        .unwrap()
+        .into_admin_config();
+
+        assert_eq!(
+            result.map(|_| ()).map_err(|error| error.to_string()),
+            Err("tenant identifier was invalid".to_owned())
+        );
+    }
+}
+
 #[test]
 fn migrate_and_lifecycle_use_only_the_administrative_database_url_file() {
     assert!(

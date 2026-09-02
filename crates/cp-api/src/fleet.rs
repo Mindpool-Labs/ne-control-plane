@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cp_runner_svc::{FleetPrincipal, FleetServiceError, parse_poll_body};
+use cp_runner_svc::{FleetPollEffects, FleetPrincipal, FleetServiceError, parse_poll_body};
 use ne_protocol::fleet::{
     FLEET_PROTOCOL_V1, FleetErrorCode, FleetErrorResponse, FleetProtocolRange, FleetReplayStatus,
 };
@@ -80,6 +80,18 @@ pub struct FleetPollOperations {
 }
 
 impl FleetPollOperations {
+    /// Construct operation counts from store-owned fresh effects.
+    #[must_use]
+    pub const fn from_effects(effects: FleetPollEffects) -> Self {
+        Self {
+            assigned: effects.assigned_leases() as usize,
+            renewed: effects.renewed_leases() as usize,
+            released: effects.released_leases() as usize,
+            completed: effects.completed_leases() as usize,
+            expired_leases: effects.expired_leases(),
+        }
+    }
+
     /// Construct bounded operation counts for the private metrics boundary.
     #[must_use]
     pub const fn new(assigned: usize, renewed: usize, released: usize, completed: usize) -> Self {
@@ -409,18 +421,11 @@ pub async fn poll(
         .poll(principal, &request)
         .await
         .map_err(FleetHttpError::from)?;
-    let expired_leases = success.effects().expired_leases();
+    let effects = success.effects();
     let response = success.into_response();
     let outcome = FleetPollOutcome::from_replay_status(response.replay_status);
     let operations = if outcome == FleetPollOutcome::AcceptedFresh {
-        let request = request.request();
-        FleetPollOperations::new(
-            response.leases.len(),
-            request.renewals.len(),
-            request.releases.len(),
-            request.terminal_reports.len(),
-        )
-        .with_expired_leases(expired_leases)
+        FleetPollOperations::from_effects(effects)
     } else {
         FleetPollOperations::default()
     };
@@ -459,7 +464,12 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
 mod tests {
     use axum::response::IntoResponse as _;
 
-    use super::{FleetHttpError, FleetPollObservation, FleetPollOutcome, FleetReplayStatus};
+    use cp_runner_svc::FleetPollEffects;
+
+    use super::{
+        FleetHttpError, FleetPollObservation, FleetPollOperations, FleetPollOutcome,
+        FleetReplayStatus,
+    };
 
     /// This catches the server falling back to HTTP status after a typed fleet
     /// rejection has already been classified at the route boundary.
@@ -528,6 +538,17 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    /// Metrics must consume database-confirmed effects, never public lease or
+    /// request operation lists that can include accepted idempotent no-ops.
+    #[test]
+    fn fresh_operations_are_derived_only_from_private_effects() {
+        let operations = FleetPollOperations::from_effects(FleetPollEffects::new(2, 3, 4, 5, 7));
+
+        assert_eq!(operations.counts(), (2, 3, 4, 5));
+        assert_eq!(operations.expired_leases(), 7);
+        assert!(!operations.is_zero());
     }
 
     /// This pins every accepted replay state to its separate typed outcome.

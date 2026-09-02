@@ -1071,27 +1071,42 @@ async fn only_an_active_tenant_runner_and_certificate_resolve() {
 /// revoked runner remains terminal.
 #[tokio::test]
 async fn runner_drain_transition_matrix_is_bounded_and_terminal() {
-    let store = migrated_store().await;
+    let (store, pool) = migrated_store_and_pool().await;
     let tenant = TenantId::new("tenant-drain").unwrap();
+    let other_tenant = TenantId::new("tenant-other").unwrap();
     let runner = RunnerId::new("runner-drain").unwrap();
     store.create_tenant(&tenant, NOW).await.unwrap();
+    store.create_tenant(&other_tenant, NOW).await.unwrap();
     store.create_runner(&tenant, &runner, NOW).await.unwrap();
 
-    store.drain_runner(&runner, NOW + 1).await.unwrap();
-    store.drain_runner(&runner, NOW + 2).await.unwrap();
+    assert_eq!(
+        store.drain_runner(&other_tenant, &runner, NOW + 1).await,
+        Err(AuthorizationError::RunnerNotAuthorized),
+        "a tenant cannot drain a runner it does not own"
+    );
+    let initial_state: String =
+        sqlx::query_scalar("SELECT state FROM runners WHERE runner_id = $1")
+            .bind(runner.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(initial_state, "active");
+
+    store.drain_runner(&tenant, &runner, NOW + 1).await.unwrap();
+    store.drain_runner(&tenant, &runner, NOW + 2).await.unwrap();
     store.activate_runner(&runner, NOW + 3).await.unwrap();
-    store.drain_runner(&runner, NOW + 4).await.unwrap();
+    store.drain_runner(&tenant, &runner, NOW + 4).await.unwrap();
     store.suspend_runner(&runner, NOW + 5).await.unwrap();
     assert_eq!(
-        store.drain_runner(&runner, NOW + 5).await,
+        store.drain_runner(&tenant, &runner, NOW + 5).await,
         Err(AuthorizationError::RunnerNotAuthorized)
     );
     store.activate_runner(&runner, NOW + 6).await.unwrap();
-    store.drain_runner(&runner, NOW + 7).await.unwrap();
+    store.drain_runner(&tenant, &runner, NOW + 7).await.unwrap();
     store.revoke_runner(&runner, NOW + 8).await.unwrap();
 
     for result in [
-        store.drain_runner(&runner, NOW + 9).await,
+        store.drain_runner(&tenant, &runner, NOW + 9).await,
         store.activate_runner(&runner, NOW + 9).await,
         store.suspend_runner(&runner, NOW + 9).await,
     ] {

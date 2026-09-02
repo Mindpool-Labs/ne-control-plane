@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use cp_api::authorization::TenantId;
 use cp_kms::TransitConfig;
 use reqwest::Url;
 use zeroize::Zeroizing;
@@ -239,13 +240,62 @@ impl Cli {
             | Command::Runner(_)
             | Command::Certificate(_)
             | Command::Binding(_)
-            | Command::Grant(_) => Ok(AdminConfig {
-                database_url_file: required_file(admin_database_url_file, "admin database URL")?,
-                command,
-            }),
+            | Command::Grant(_) => {
+                validate_administrative_tenant_ids(&command)?;
+                Ok(AdminConfig {
+                    database_url_file: required_file(
+                        admin_database_url_file,
+                        "admin database URL",
+                    )?,
+                    command,
+                })
+            }
             _ => bail!("administrative configuration requires an administrative command"),
         }
     }
+}
+
+fn validate_administrative_tenant_ids(command: &Command) -> Result<()> {
+    let tenant_id = match command {
+        Command::Tenant(TenantArgs {
+            action: TenantAction::Create { tenant_id } | TenantAction::Disable { tenant_id },
+        })
+        | Command::Runner(RunnerArgs {
+            action:
+                RunnerAction::Enroll(EnrollArgs { tenant_id, .. })
+                | RunnerAction::Drain { tenant_id, .. }
+                | RunnerAction::Attestation(RunnerAttestationArgs {
+                    action: RunnerAttestationAction::Bind(BindAttestationArgs { tenant_id, .. }),
+                }),
+        })
+        | Command::Certificate(CertificateArgs {
+            action: CertificateAction::Rotate { tenant_id, .. },
+        })
+        | Command::Binding(BindingArgs {
+            action: BindingAction::Revoke { tenant_id, .. },
+        })
+        | Command::Grant(GrantArgs {
+            action: GrantAction::Create(GrantCreateArgs { tenant_id, .. }),
+        }) => Some(tenant_id),
+        Command::Runner(RunnerArgs {
+            action:
+                RunnerAction::Suspend { .. }
+                | RunnerAction::Activate { .. }
+                | RunnerAction::Revoke { .. },
+        })
+        | Command::Certificate(CertificateArgs {
+            action: CertificateAction::Revoke { .. },
+        })
+        | Command::Grant(GrantArgs {
+            action: GrantAction::Revoke { .. },
+        })
+        | Command::Migrate(_)
+        | Command::Serve(_) => None,
+    };
+    if tenant_id.is_some_and(|tenant_id| TenantId::new(tenant_id.to_owned()).is_err()) {
+        bail!("tenant identifier was invalid");
+    }
+    Ok(())
 }
 
 /// Control-plane process actions.

@@ -552,6 +552,11 @@ DECLARE
     v_expired RECORD;
     v_expired_leases INTEGER := 0;
     v_expired_rows INTEGER;
+    v_assigned_leases INTEGER := 0;
+    v_renewed_leases INTEGER := 0;
+    v_released_leases INTEGER := 0;
+    v_completed_leases INTEGER := 0;
+    v_effect_rows INTEGER;
     v_lease_id UUID;
     v_attempt_generation INTEGER;
     v_lease_interval INTERVAL;
@@ -952,12 +957,16 @@ BEGIN
             UPDATE %1$I.job_attempts
             SET lease_expires_at = v_now + v_lease_interval
             WHERE tenant_id = v_tenant_id AND job_id = v_operation_job_id
-              AND attempt_generation = v_operation_generation;
+              AND attempt_generation = v_operation_generation AND state = 'leased';
+            GET DIAGNOSTICS v_effect_rows = ROW_COUNT;
+            v_renewed_leases := v_renewed_leases + v_effect_rows;
         ELSE
             UPDATE %1$I.job_attempts
             SET state = 'released', closed_at = v_now
             WHERE tenant_id = v_tenant_id AND job_id = v_operation_job_id
-              AND attempt_generation = v_operation_generation;
+              AND attempt_generation = v_operation_generation AND state = 'leased';
+            GET DIAGNOSTICS v_effect_rows = ROW_COUNT;
+            v_released_leases := v_released_leases + v_effect_rows;
             UPDATE %1$I.jobs SET
                 state = CASE WHEN v_operation_generation >= v_attempt.max_attempts THEN 'dead_letter' ELSE 'ready' END,
                 closed_at = CASE WHEN v_operation_generation >= v_attempt.max_attempts THEN v_now ELSE NULL END
@@ -1007,7 +1016,9 @@ BEGIN
                 cpu_milliseconds = (v_report.value ->> 'cpu_milliseconds')::BIGINT,
                 output_bytes = (v_report.value ->> 'output_bytes')::BIGINT
             WHERE tenant_id = v_tenant_id AND job_id = v_report_job_id
-              AND attempt_generation = v_report_generation;
+              AND attempt_generation = v_report_generation AND state = 'leased';
+            GET DIAGNOSTICS v_effect_rows = ROW_COUNT;
+            v_completed_leases := v_completed_leases + v_effect_rows;
             UPDATE %1$I.jobs SET
                 state = CASE
                     WHEN v_report.value ->> 'outcome' = 'succeeded' THEN 'succeeded'
@@ -1096,6 +1107,8 @@ BEGIN
             v_now + v_lease_interval,
             'leased', NULL, NULL, NULL, NULL
         );
+        GET DIAGNOSTICS v_effect_rows = ROW_COUNT;
+        v_assigned_leases := v_assigned_leases + v_effect_rows;
         UPDATE %1$I.jobs SET state = 'leased' WHERE tenant_id = v_candidate.tenant_id AND job_id = v_candidate.job_id;
         v_leases := v_leases || pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object(
             'job_id', v_candidate.job_id, 'lease_id', v_lease_id,
@@ -1124,7 +1137,13 @@ BEGIN
         v_tenant_id, v_runner_id, v_process_id, v_request_id, v_sequence,
         p_request_sha256, v_result, v_now, v_now + pg_catalog.make_interval(secs => p_receipt_retention_seconds)
     );
-    RETURN v_result || pg_catalog.jsonb_build_object('_expired_leases', v_expired_leases);
+    RETURN v_result || pg_catalog.jsonb_build_object(
+        '_assigned_leases', v_assigned_leases,
+        '_renewed_leases', v_renewed_leases,
+        '_released_leases', v_released_leases,
+        '_completed_leases', v_completed_leases,
+        '_expired_leases', v_expired_leases
+    );
 END
 $body$
 $fleet_poll$, v_schema);
@@ -1147,9 +1166,10 @@ DECLARE
     v_attempts_deleted BIGINT := 0;
     v_jobs_deleted BIGINT := 0;
     v_sessions_deleted BIGINT := 0;
+    v_remaining_other INTEGER;
 BEGIN
     PERFORM pg_catalog.set_config('lock_timeout', '250ms', true);
-    PERFORM pg_catalog.set_config('statement_timeout', '2s', true);
+    PERFORM pg_catalog.set_config('statement_timeout', '5s', true);
     IF p_receipt_row_limit IS NULL
        OR p_other_row_limit IS NULL
        OR p_attempt_retention_seconds IS NULL
@@ -1160,6 +1180,7 @@ BEGIN
        OR p_stale_capacity_threshold_seconds NOT BETWEEN 1 AND 31536000 THEN
         RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
     END IF;
+    v_remaining_other := p_other_row_limit;
     v_session_retention_seconds := p_attempt_retention_seconds + 86400;
     IF v_session_retention_seconds < p_attempt_retention_seconds THEN
         RETURN pg_catalog.jsonb_build_object('status', 'invalid_input');
@@ -1167,7 +1188,7 @@ BEGIN
     v_now := pg_catalog.clock_timestamp();
     WITH victims AS (
         SELECT ctid FROM %1$I.runner_poll_receipts
-        WHERE expires_at <= v_now ORDER BY expires_at LIMIT p_receipt_row_limit
+        WHERE expires_at <= v_now ORDER BY expires_at FOR UPDATE SKIP LOCKED LIMIT p_receipt_row_limit
     ), deleted AS (
         DELETE FROM %1$I.runner_poll_receipts r USING victims v WHERE r.ctid = v.ctid RETURNING 1
     ) SELECT count(*) INTO v_receipts_deleted FROM deleted;
@@ -1180,23 +1201,25 @@ BEGIN
                 AND job.job_id = job_attempts.job_id
                 AND job.state IN ('ready', 'leased')
           )
-        ORDER BY closed_at LIMIT p_other_row_limit
+        ORDER BY closed_at FOR UPDATE SKIP LOCKED LIMIT v_remaining_other
     ), deleted AS (
         DELETE FROM %1$I.job_attempts a USING victims v WHERE a.ctid = v.ctid RETURNING 1
     ) SELECT count(*) INTO v_attempts_deleted FROM deleted;
+    v_remaining_other := v_remaining_other - v_attempts_deleted;
     WITH victims AS (
         SELECT ctid FROM %1$I.jobs j
         WHERE closed_at IS NOT NULL AND closed_at <= v_now - pg_catalog.make_interval(secs => p_attempt_retention_seconds)
           AND NOT EXISTS (SELECT 1 FROM %1$I.job_attempts a WHERE a.tenant_id = j.tenant_id AND a.job_id = j.job_id)
-        ORDER BY closed_at LIMIT p_other_row_limit
+        ORDER BY closed_at FOR UPDATE SKIP LOCKED LIMIT v_remaining_other
     ), deleted AS (
         DELETE FROM %1$I.jobs j USING victims v WHERE j.ctid = v.ctid RETURNING 1
     ) SELECT count(*) INTO v_jobs_deleted FROM deleted;
+    v_remaining_other := v_remaining_other - v_jobs_deleted;
     WITH victims AS (
         SELECT ctid FROM %1$I.runner_sessions
         WHERE closed_at IS NOT NULL AND closed_at <= v_now - pg_catalog.make_interval(secs => v_session_retention_seconds)
           AND NOT EXISTS (SELECT 1 FROM %1$I.job_attempts a WHERE a.tenant_id = runner_sessions.tenant_id AND a.runner_id = runner_sessions.runner_id AND a.session_id = runner_sessions.session_id)
-        ORDER BY closed_at LIMIT p_other_row_limit
+        ORDER BY closed_at FOR UPDATE SKIP LOCKED LIMIT v_remaining_other
     ), deleted AS (
         DELETE FROM %1$I.runner_sessions s USING victims v WHERE s.ctid = v.ctid RETURNING 1
     ) SELECT count(*) INTO v_sessions_deleted FROM deleted;

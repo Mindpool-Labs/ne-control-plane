@@ -1172,6 +1172,7 @@ async fn adapter_release_never_returns_the_released_job_in_the_same_response() {
         unreachable!("first poll receives the fixture lease")
     };
     assert_eq!(first.leases.len(), 1);
+    assert_eq!(first.effects().assigned_leases(), 1);
     let session_id = serde_json::to_value(&first.session).expect("serialize session")["session_id"]
         .as_str()
         .expect("session identifier")
@@ -1202,6 +1203,7 @@ async fn adapter_release_never_returns_the_released_job_in_the_same_response() {
         released.leases.is_empty(),
         "released job is not returned again"
     );
+    assert_eq!(released.effects().released_leases(), 1);
     assert_eq!(
         sqlx::query_as::<_, (String, String, i64)>(
             "SELECT (SELECT state FROM jobs WHERE tenant_id = 'tenant-a' AND job_id = 'job-release'), \
@@ -1337,6 +1339,7 @@ async fn adapter_renewal_is_live_only_and_terminal_report_at_exact_expiry_is_sta
         unreachable!("live renewal has an accepted response")
     };
     assert_eq!(renewed.accepted_sequence, 2);
+    assert_eq!(renewed.effects().renewed_leases(), 1);
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT lease_expires_at > clock_timestamp() FROM job_attempts WHERE lease_id = $1::uuid",
@@ -1426,6 +1429,8 @@ async fn adapter_terminal_result_is_idempotent_but_conflicting_result_is_rejecte
     else {
         unreachable!("first poll receives fixture lease")
     };
+    assert_eq!(first.effects().assigned_leases(), 1);
+    assert_eq!(first.effects().completed_leases(), 0);
     let session_id = response_identifier(
         serde_json::to_value(&first.session).expect("serialize database-authored session"),
         "session_id",
@@ -1455,6 +1460,7 @@ async fn adapter_terminal_result_is_idempotent_but_conflicting_result_is_rejecte
         unreachable!("first terminal report is accepted")
     };
     assert_eq!(completed.accepted_sequence, 2);
+    assert_eq!(completed.effects().completed_leases(), 1);
     let terminal_before: (String, String, i64, i64, i64) = sqlx::query_as(
         "SELECT state, terminal_result_code, cpu_milliseconds, output_bytes, \
                 (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-terminal-idempotency') \
@@ -1486,6 +1492,7 @@ async fn adapter_terminal_result_is_idempotent_but_conflicting_result_is_rejecte
         unreachable!("identical terminal report has an accepted response")
     };
     assert_eq!(duplicate.accepted_sequence, 3);
+    assert_eq!(duplicate.effects().completed_leases(), 0);
     assert_eq!(
         sqlx::query_as::<_, (String, String, i64, i64, i64)>(
             "SELECT state, terminal_result_code, cpu_milliseconds, output_bytes, \
@@ -2603,12 +2610,12 @@ async fn adapter_maintenance_uses_configured_retention_and_keeps_process_tombsto
         cp_runner_svc::MaintenanceResult {
             receipts_deleted: 1,
             attempts_deleted: 1,
-            jobs_deleted: 1,
-            sessions_deleted: 1,
+            jobs_deleted: 0,
+            sessions_deleted: 0,
             active_sessions: 0,
             stale_capacity_rows: 0,
             current_leases: 0,
-            dead_letter_jobs: 2,
+            dead_letter_jobs: 3,
         },
         "first bounded batch deletes only just-expired rows and maps database counts"
     );
@@ -2623,26 +2630,62 @@ async fn adapter_maintenance_uses_configured_retention_and_keeps_process_tombsto
         .fetch_one(&pool)
         .await
         .expect("read bounded first maintenance state"),
-        (2, 2, 2, 2, 1),
-        "equality and inside-retention rows remain after the first bounded batch"
+        (2, 2, 3, 3, 1),
+        "the shared non-receipt budget stops after deleting one child attempt"
     );
-    assert_eq!(
-        store
-            .maintain(limits)
-            .await
-            .expect("second maintenance batch"),
-        cp_runner_svc::MaintenanceResult {
-            receipts_deleted: 1,
-            attempts_deleted: 1,
-            jobs_deleted: 1,
-            sessions_deleted: 1,
-            active_sessions: 0,
-            stale_capacity_rows: 0,
-            current_leases: 0,
-            dead_letter_jobs: 1,
-        },
-        "equality cutoffs are deleted on the second bounded database-authored batch"
-    );
+    for (label, expected) in [
+        (
+            "second child attempt",
+            cp_runner_svc::MaintenanceResult {
+                receipts_deleted: 1,
+                attempts_deleted: 1,
+                jobs_deleted: 0,
+                sessions_deleted: 0,
+                active_sessions: 0,
+                stale_capacity_rows: 0,
+                current_leases: 0,
+                dead_letter_jobs: 3,
+            },
+        ),
+        (
+            "first parent job",
+            cp_runner_svc::MaintenanceResult {
+                jobs_deleted: 1,
+                dead_letter_jobs: 2,
+                ..cp_runner_svc::MaintenanceResult::default()
+            },
+        ),
+        (
+            "second parent job",
+            cp_runner_svc::MaintenanceResult {
+                jobs_deleted: 1,
+                dead_letter_jobs: 1,
+                ..cp_runner_svc::MaintenanceResult::default()
+            },
+        ),
+        (
+            "first unreferenced session",
+            cp_runner_svc::MaintenanceResult {
+                sessions_deleted: 1,
+                dead_letter_jobs: 1,
+                ..cp_runner_svc::MaintenanceResult::default()
+            },
+        ),
+        (
+            "second unreferenced session",
+            cp_runner_svc::MaintenanceResult {
+                sessions_deleted: 1,
+                dead_letter_jobs: 1,
+                ..cp_runner_svc::MaintenanceResult::default()
+            },
+        ),
+    ] {
+        assert_eq!(
+            store.maintain(limits).await.expect(label),
+            expected,
+            "each batch spends one shared non-receipt row in child-first order"
+        );
+    }
     assert_eq!(
         sqlx::query_as::<_, (i64, i64, i64, i64, String, String, i64, i64, bool)>(
             "SELECT (SELECT count(*)::BIGINT FROM runner_poll_receipts), \
@@ -4034,7 +4077,9 @@ async fn poll_binds_only_validated_authority_values_in_one_database_call() {
         "session":{"session_id":"550e8400-e29b-41d4-a716-446655440002", "generation":1},
         "request_id":"550e8400-e29b-41d4-a716-446655440001", "accepted_sequence":1,
         "server_time_unix_ms":1_700_000_000_000i64, "poll_after_ms":5000,
-        "replay_status":"fresh", "leases":[], "_expired_leases":0
+        "replay_status":"fresh", "leases":[],
+        "_assigned_leases":0, "_renewed_leases":0, "_released_leases":0,
+        "_completed_leases":0, "_expired_leases":0
     }))
     .await;
     let principal = FleetPrincipal::from_certificate_sha256([0xabu8; 32]);

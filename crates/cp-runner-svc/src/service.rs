@@ -64,7 +64,7 @@ pub struct FleetStoreSettings {
     pub lease_duration_ms: u32,
     /// Retention for accepted-poll receipts.
     pub receipt_retention_seconds: i64,
-    /// Retention for attempt records.
+    /// Retention for attempt records; sessions retain this plus SQL's 24-hour grace.
     pub attempt_retention_seconds: i64,
     /// Capacity age threshold derived during server configuration.
     pub stale_capacity_after_seconds: i32,
@@ -95,7 +95,7 @@ impl FleetStoreSettings {
         Ok(self)
     }
 
-    /// Derive a session-retention duration from the bounded attempt record.
+    /// Derive session retention as attempt retention plus the SQL 24-hour grace.
     ///
     /// # Errors
     ///
@@ -103,7 +103,7 @@ impl FleetStoreSettings {
     /// overflowing duration conversion.
     pub fn session_retention_seconds(self) -> Result<i64, FleetServiceError> {
         self.attempt_retention_seconds
-            .checked_add(self.lease_duration_seconds()?)
+            .checked_add(86_400)
             .ok_or(FleetServiceError::InvalidSettings)
     }
 
@@ -118,18 +118,6 @@ impl FleetStoreSettings {
         }
         Ok(self.stale_capacity_after_seconds)
     }
-
-    fn lease_duration_seconds(self) -> Result<i64, FleetServiceError> {
-        milliseconds_to_seconds(u64::from(self.lease_duration_ms))
-    }
-}
-
-fn milliseconds_to_seconds(milliseconds: u64) -> Result<i64, FleetServiceError> {
-    let seconds = milliseconds
-        .checked_add(999)
-        .ok_or(FleetServiceError::InvalidSettings)?
-        / 1_000;
-    i64::try_from(seconds).map_err(|_| FleetServiceError::InvalidSettings)
 }
 
 /// Summary counters from one bounded maintenance run.
@@ -168,20 +156,66 @@ pub enum FleetStoreOutcome {
 /// response fields nor receipt contents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FleetPollEffects {
-    expired_leases: u8,
+    assigned: u8,
+    renewed: u8,
+    released: u8,
+    completed: u8,
+    expired: u8,
 }
 
 impl FleetPollEffects {
-    /// Construct effects from the bounded recovery loop count.
+    /// Construct all bounded effects reported by one fresh committed poll.
+    #[must_use]
+    pub const fn new(
+        assigned_leases: u8,
+        renewed_leases: u8,
+        released_leases: u8,
+        completed_leases: u8,
+        expired_leases: u8,
+    ) -> Self {
+        Self {
+            assigned: assigned_leases,
+            renewed: renewed_leases,
+            released: released_leases,
+            completed: completed_leases,
+            expired: expired_leases,
+        }
+    }
+
+    /// Construct effects with only bounded expiry recovery for compatibility.
     #[must_use]
     pub const fn with_expired_leases(expired_leases: u8) -> Self {
-        Self { expired_leases }
+        Self::new(0, 0, 0, 0, expired_leases)
+    }
+
+    /// Return assigned leases.
+    #[must_use]
+    pub const fn assigned_leases(self) -> u8 {
+        self.assigned
+    }
+
+    /// Return renewed leases.
+    #[must_use]
+    pub const fn renewed_leases(self) -> u8 {
+        self.renewed
+    }
+
+    /// Return released leases.
+    #[must_use]
+    pub const fn released_leases(self) -> u8 {
+        self.released
+    }
+
+    /// Return terminally completed leases.
+    #[must_use]
+    pub const fn completed_leases(self) -> u8 {
+        self.completed
     }
 
     /// Return the number of leases actually transitioned to expired.
     #[must_use]
     pub const fn expired_leases(self) -> u8 {
-        self.expired_leases
+        self.expired
     }
 }
 
@@ -424,11 +458,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_preserves_private_fresh_expiry_effects() {
+    async fn service_preserves_private_fresh_effects() {
         let service = FleetService::new(Arc::new(FakeStore {
             reply: FleetStoreOutcome::Accepted(FleetPollSuccess::with_effects(
                 response(FleetReplayStatus::Fresh),
-                FleetPollEffects::with_expired_leases(7),
+                FleetPollEffects::new(2, 3, 4, 5, 7),
             )),
             principal: Mutex::new(None),
         }));
@@ -440,6 +474,10 @@ mod tests {
             )
             .await
             .expect("fresh success");
+        assert_eq!(success.effects().assigned_leases(), 2);
+        assert_eq!(success.effects().renewed_leases(), 3);
+        assert_eq!(success.effects().released_leases(), 4);
+        assert_eq!(success.effects().completed_leases(), 5);
         assert_eq!(success.effects().expired_leases(), 7);
     }
 
@@ -556,7 +594,7 @@ mod tests {
             stale_capacity_after_seconds: 30,
         };
         assert_eq!(settings.validate(), Ok(settings));
-        assert_eq!(settings.session_retention_seconds(), Ok(915));
+        assert_eq!(settings.session_retention_seconds(), Ok(87_300));
         assert_eq!(settings.stale_capacity_after_seconds(), Ok(30));
 
         for invalid in [
