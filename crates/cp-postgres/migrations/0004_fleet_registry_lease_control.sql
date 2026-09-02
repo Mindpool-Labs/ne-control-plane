@@ -536,7 +536,7 @@ DECLARE
     v_result JSONB;
     v_candidate RECORD;
     v_candidate_job_ids TEXT[] := ARRAY[]::TEXT[];
-    v_recovery_job_ids TEXT[] := ARRAY[]::TEXT[];
+    v_recovery_lease_ids UUID[] := ARRAY[]::UUID[];
     v_recovery_leader BOOLEAN := false;
     v_report RECORD;
     v_attempt RECORD;
@@ -820,13 +820,13 @@ BEGIN
     );
     IF v_recovery_leader THEN
         FOR v_expired IN
-            SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
+            SELECT a.tenant_id, a.job_id, a.lease_id, a.attempt_generation, j.max_attempts
             FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
             WHERE a.tenant_id = v_tenant_id AND a.state = 'leased'
             ORDER BY a.lease_expires_at, a.tenant_id, a.job_id, a.attempt_generation
             LIMIT 32
         LOOP
-            v_recovery_job_ids := pg_catalog.array_append(v_recovery_job_ids, v_expired.job_id);
+            v_recovery_lease_ids := pg_catalog.array_append(v_recovery_lease_ids, v_expired.lease_id);
         END LOOP;
         -- The selected identities are now locked in the same job/generation
         -- order as lease operations. Only after every retained row is locked
@@ -834,7 +834,7 @@ BEGIN
         FOR v_expired IN
             SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
             FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
-            WHERE a.tenant_id = v_tenant_id AND a.job_id = ANY(v_recovery_job_ids)
+            WHERE a.tenant_id = v_tenant_id AND a.lease_id = ANY(v_recovery_lease_ids)
               AND a.state = 'leased'
             ORDER BY a.tenant_id, a.job_id, a.attempt_generation
             FOR UPDATE OF a, j
@@ -1031,7 +1031,7 @@ BEGIN
     FOR v_expired IN
         SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
         FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
-        WHERE a.tenant_id = v_tenant_id AND a.job_id = ANY(v_recovery_job_ids)
+        WHERE a.tenant_id = v_tenant_id AND a.lease_id = ANY(v_recovery_lease_ids)
           AND a.state = 'leased'
           AND a.lease_expires_at <= v_now
         ORDER BY a.tenant_id, a.job_id, a.attempt_generation

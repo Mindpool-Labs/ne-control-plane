@@ -3585,6 +3585,219 @@ async fn adapter_recovery_prioritizes_expired_attempt_over_32_lower_sorted_live_
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_recovery_retains_selected_lease_identity_across_generation_replacement() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) \
+         VALUES ('runner-b','tenant-a','active',1,1,NULL); \
+         INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) \
+         VALUES (decode(repeat('bc',32),'hex'),'runner-b','tenant-a','active',1,NULL); \
+         SET ROLE cp_control_plane_owner; \
+         INSERT INTO jobs VALUES ('tenant-a','job-retained-lease-identity','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create retained-lease-identity fixture");
+    let FleetStoreOutcome::Accepted(first) = store
+        .poll(
+            FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+            &contract_poll_for_process(
+                "550e8400-e29b-41d4-a716-446655440501",
+                1,
+                "550e8400-e29b-41d4-a716-446655440502",
+                None,
+            ),
+        )
+        .await
+        .expect("runner-a leases generation one")
+    else {
+        unreachable!("runner-a receives the generation-one lease")
+    };
+    let selected_lease_id = response_identifier(
+        serde_json::to_value(&first.leases[0]).expect("serialize generation-one lease"),
+        "lease_id",
+    );
+    let replacement_lease_id = "550e8400-e29b-41d4-a716-446655440503";
+
+    // This RLS predicate is a database barrier on the first job-attempt
+    // access, which is the nonlocking phase-one recovery scan for this poll.
+    // Releasing its advisory holder lets the later lock pass run normally.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON SCHEMA \"{schema}\" TO cp_control_plane_owner; \
+         SET ROLE cp_control_plane_owner; \
+         CREATE FUNCTION cp_fleet_test_pause_selected_recovery_identity(p_lease_id UUID) RETURNS BOOLEAN \
+         LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF current_setting('application_name', true) = 'fleet-stale-identity' THEN \
+             PERFORM pg_catalog.pg_advisory_xact_lock(731609); \
+           END IF; \
+           RETURN true; \
+         END $$; \
+         CREATE FUNCTION cp_fleet_test_pause_replacement_expiry() RETURNS trigger \
+         LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF OLD.lease_id = '{replacement_lease_id}'::uuid AND NEW.state = 'expired' THEN \
+             PERFORM pg_catalog.pg_advisory_xact_lock(731610); \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         ALTER TABLE job_attempts ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE job_attempts FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY cp_fleet_test_selected_recovery_identity ON job_attempts FOR ALL TO PUBLIC \
+           USING (\"{schema}\".cp_fleet_test_pause_selected_recovery_identity(lease_id)) \
+           WITH CHECK (true); \
+         CREATE TRIGGER cp_fleet_test_pause_replacement_expiry \
+           BEFORE UPDATE OF state ON job_attempts FOR EACH ROW \
+           WHEN (NEW.state = 'expired') EXECUTE FUNCTION cp_fleet_test_pause_replacement_expiry(); \
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("install deterministic selected-identity and replacement-expiry barriers");
+
+    let mut selection_holder = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect selected-identity advisory barrier holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; \
+         SELECT pg_catalog.pg_advisory_xact_lock(731609)"
+    )))
+    .execute(&mut selection_holder)
+    .await
+    .expect("hold selected-identity advisory barrier");
+    let mut replacement_holder = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect replacement-expiry advisory barrier holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; \
+         SELECT pg_catalog.pg_advisory_xact_lock(731610)"
+    )))
+    .execute(&mut replacement_holder)
+    .await
+    .expect("hold replacement-expiry advisory barrier");
+
+    let recovery_pool =
+        independent_scoped_pool_with_application_name(&schema, "fleet-stale-identity").await;
+    sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&recovery_pool)
+        .await
+        .expect("warm selected-identity recovery pool");
+    let recovery_store = PostgresFleetStore::new(recovery_pool, settings());
+    let recovery = tokio::spawn(async move {
+        recovery_store
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xbcu8; 32]),
+                &contract_poll_for_process(
+                    "550e8400-e29b-41d4-a716-446655440504",
+                    1,
+                    "550e8400-e29b-41d4-a716-446655440505",
+                    None,
+                ),
+            )
+            .await
+    });
+    wait_for_named_fleet_poll_lock(&pool, "fleet-stale-identity").await;
+
+    let mut replacement_writer = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect generation-replacement writer");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_control_plane_owner; \
+         UPDATE job_attempts SET state = 'released', closed_at = clock_timestamp() \
+         WHERE lease_id = '{selected_lease_id}'::uuid; \
+         UPDATE jobs SET state = 'ready', closed_at = NULL WHERE job_id = 'job-retained-lease-identity'; \
+         INSERT INTO job_attempts (tenant_id,job_id,session_id,runner_id,lease_id,attempt_generation,leased_at,lease_expires_at,state,closed_at,terminal_result_code,cpu_milliseconds,output_bytes) \
+         SELECT tenant_id,job_id,session_id,runner_id,'{replacement_lease_id}'::uuid,2,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '1 second','leased',NULL,NULL,NULL,NULL \
+         FROM job_attempts WHERE lease_id = '{selected_lease_id}'::uuid; \
+         UPDATE jobs SET state = 'leased' WHERE job_id = 'job-retained-lease-identity'; \
+         COMMIT"
+    )))
+    .execute(&mut replacement_writer)
+    .await
+    .expect("close selected generation one and create expired generation two");
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut selection_holder)
+        .await
+        .expect("release phase-one selected-identity barrier");
+
+    // On the defective job-ID retention path, recovery locks generation two
+    // and waits in this trigger. With immutable lease retention it completes
+    // without acquiring that replacement lock. This observes a database lock,
+    // not elapsed time.
+    let mut replacement_lock_wait_observed = false;
+    let mut recovery_completed = false;
+    for _ in 0..1_000 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                 SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND application_name = 'fleet-stale-identity' \
+                   AND wait_event_type = 'Lock' \
+                   AND query LIKE 'SELECT cp_fleet_poll%' \
+             )",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("inspect replacement-generation recovery lock wait");
+        if waiting {
+            replacement_lock_wait_observed = true;
+            break;
+        }
+        if recovery.is_finished() {
+            recovery_completed = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        replacement_lock_wait_observed || recovery_completed,
+        "recovery neither completed nor reached the deterministic replacement barrier"
+    );
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut replacement_holder)
+        .await
+        .expect("release replacement-expiry advisory barrier");
+    let recovery_outcome = recovery
+        .await
+        .expect("join selected-identity recovery poll")
+        .expect("recovery poll receives an authoritative response");
+    let durable: (String, String, String, i64) = sqlx::query_as(
+        "SELECT (SELECT state FROM jobs WHERE job_id = 'job-retained-lease-identity'), \
+                (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
+                (SELECT state FROM job_attempts WHERE lease_id = $2::uuid), \
+                (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-retained-lease-identity')",
+    )
+    .bind(&selected_lease_id)
+    .bind(replacement_lease_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read retained-identity recovery durable state");
+    drop_schema(&pool, &schema).await;
+
+    let FleetStoreOutcome::Accepted(response) = recovery_outcome else {
+        unreachable!("recovery returns an accepted acknowledgement")
+    };
+    assert!(response.leases.is_empty());
+    assert!(
+        !replacement_lock_wait_observed,
+        "recovery must not lock generation two after retaining generation one"
+    );
+    assert_eq!(
+        durable,
+        (
+            "leased".to_owned(),
+            "released".to_owned(),
+            "leased".to_owned(),
+            2,
+        ),
+        "the stale retained generation cannot mutate the current generation"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn adapter_operation_and_recovery_lock_shared_jobs_in_one_global_order() {
     let (store, pool, schema) = migrated_store().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
