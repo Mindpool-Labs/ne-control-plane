@@ -5,6 +5,7 @@ DECLARE
     v_schema NAME := pg_catalog.current_schema();
     v_schema_oid OID;
     v_relation RECORD;
+    v_migration_role_oid OID;
     v_runtime_role_oid OID;
     v_owner_role_oid OID;
     v_recorder_oid OID;
@@ -42,6 +43,8 @@ BEGIN
     FROM pg_catalog.pg_roles WHERE rolname = 'cp_server_runtime';
     SELECT oid INTO v_owner_role_oid
     FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner';
+    SELECT oid INTO v_migration_role_oid
+    FROM pg_catalog.pg_roles WHERE rolname = CURRENT_USER;
 
     IF EXISTS (
         SELECT 1 FROM pg_catalog.pg_roles role_row
@@ -79,6 +82,26 @@ BEGIN
           AND NOT pg_catalog.has_schema_privilege(v_runtime_role_oid, schema_row.oid, 'CREATE')
           AND pg_catalog.has_schema_privilege(v_owner_role_oid, schema_row.oid, 'USAGE')
           AND NOT pg_catalog.has_schema_privilege(v_owner_role_oid, schema_row.oid, 'CREATE')
+    ) OR NOT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace schema_row
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            COALESCE(schema_row.nspacl, pg_catalog.acldefault('n', schema_row.nspowner))
+        ) privilege
+        WHERE schema_row.oid = v_schema_oid
+          AND privilege.grantee = v_runtime_role_oid
+          AND privilege.privilege_type = 'USAGE'
+          AND NOT privilege.is_grantable
+    ) OR NOT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace schema_row
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            COALESCE(schema_row.nspacl, pg_catalog.acldefault('n', schema_row.nspowner))
+        ) privilege
+        WHERE schema_row.oid = v_schema_oid
+          AND privilege.grantee = v_owner_role_oid
+          AND privilege.privilege_type = 'USAGE'
+          AND NOT privilege.is_grantable
     ) OR EXISTS (
         SELECT 1
         FROM pg_catalog.pg_namespace schema_row
@@ -129,7 +152,7 @@ BEGIN
         FROM pg_catalog.pg_class relation_row
         WHERE relation_row.relnamespace = v_schema_oid
           AND relation_row.relkind = 'r'
-          AND relation_row.relowner IN (v_runtime_role_oid, v_owner_role_oid)
+          AND relation_row.relowner <> v_migration_role_oid
     ) OR EXISTS (
         SELECT 1
         FROM pg_catalog.pg_class relation_row
@@ -147,7 +170,7 @@ BEGIN
                   OR (privilege.privilege_type IN ('INSERT', 'UPDATE', 'DELETE')
                       AND relation_row.relname = 'spent_attestation_nonces')
               ))
-              OR (privilege.grantee = v_owner_role_oid AND (
+              OR (privilege.grantee = v_owner_role_oid AND NOT privilege.is_grantable AND (
                   (privilege.privilege_type IN ('SELECT', 'UPDATE') AND relation_row.relname IN (
                       'tenants', 'runners', 'runner_certificates', 'runner_attestation_bindings',
                       'snapshot_bindings'))

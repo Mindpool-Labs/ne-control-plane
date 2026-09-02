@@ -338,6 +338,87 @@ async fn assert_failed_0004_preserves_0003_baseline(pool: &PgPool, schema: &str)
     );
 }
 
+async fn assert_new_baseline_drift_remains(pool: &PgPool, schema: &str, name: &str, probe: &str) {
+    let unchanged: Option<bool> = match name {
+        "runtime_direct_schema_usage" => Some(
+            sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_namespace n \
+                     CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a \
+                     WHERE n.oid = pg_catalog.to_regnamespace($1) \
+                       AND a.grantee = 0 AND a.privilege_type = 'USAGE' \
+                       AND NOT a.is_grantable \
+                 ) AND NOT EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_namespace n \
+                     CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a \
+                     WHERE n.oid = pg_catalog.to_regnamespace($1) \
+                       AND a.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_server_runtime') \
+                       AND a.privilege_type = 'USAGE' \
+                 )",
+            )
+            .bind(schema)
+            .fetch_one(pool)
+            .await
+            .expect("inspect retained runtime direct-schema-usage drift"),
+        ),
+        "owner_direct_schema_usage" => Some(
+            sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_namespace n \
+                     CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a \
+                     WHERE n.oid = pg_catalog.to_regnamespace($1) \
+                       AND a.grantee = 0 AND a.privilege_type = 'USAGE' \
+                       AND NOT a.is_grantable \
+                 ) AND NOT EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_namespace n \
+                     CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a \
+                     WHERE n.oid = pg_catalog.to_regnamespace($1) \
+                       AND a.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
+                       AND a.privilege_type = 'USAGE' \
+                 )",
+            )
+            .bind(schema)
+            .fetch_one(pool)
+            .await
+            .expect("inspect retained owner direct-schema-usage drift"),
+        ),
+        "owner_relation_grant_option" => Some(
+            sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM pg_catalog.pg_class c \
+                     CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a \
+                     WHERE c.oid = pg_catalog.to_regclass(pg_catalog.format('%I.tenants', $1)) \
+                       AND a.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') \
+                       AND a.privilege_type = 'SELECT' AND a.is_grantable \
+                 )",
+            )
+            .bind(schema)
+            .fetch_one(pool)
+            .await
+            .expect("inspect retained owner relation grant-option drift"),
+        ),
+        "ownership" => Some(
+            sqlx::query_scalar(
+                "SELECT c.relowner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $2) \
+                 FROM pg_catalog.pg_class c \
+                 WHERE c.oid = pg_catalog.to_regclass(pg_catalog.format('%I.runners', $1))",
+            )
+            .bind(schema)
+            .bind(probe)
+            .fetch_one(pool)
+            .await
+            .expect("inspect retained baseline relation-owner drift"),
+        ),
+        _ => None,
+    };
+    if let Some(unchanged) = unchanged {
+        assert!(
+            unchanged,
+            "failed 0004 must leave the {name} baseline drift unchanged"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
 async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_retries() {
@@ -385,6 +466,7 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
         raw(&pool, drift).await.expect("inject capability drift");
         let rejected = apply_0004_result(&pool, &schema).await.is_err();
         if rejected {
+            assert_new_baseline_drift_remains(&pool, &schema, name, &probe).await;
             assert_failed_0004_preserves_0003_baseline(&pool, &schema).await;
         } else {
             accepted_drift_cases.push(name);
@@ -401,7 +483,10 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
 
     for name in [
         "schema_privilege",
+        "runtime_direct_schema_usage",
+        "owner_direct_schema_usage",
         "relation_privilege",
+        "owner_relation_grant_option",
         "sequence_privilege",
         "function_privilege",
         "ownership",
@@ -415,9 +500,39 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
                 format!("GRANT CREATE ON SCHEMA \"{schema}\" TO cp_server_runtime"),
                 format!("REVOKE CREATE ON SCHEMA \"{schema}\" FROM cp_server_runtime"),
             ),
+            "runtime_direct_schema_usage" => (
+                format!(
+                    "GRANT USAGE ON SCHEMA \"{schema}\" TO PUBLIC; \
+                     REVOKE USAGE ON SCHEMA \"{schema}\" FROM cp_server_runtime"
+                ),
+                format!(
+                    "GRANT USAGE ON SCHEMA \"{schema}\" TO cp_server_runtime; \
+                     REVOKE USAGE ON SCHEMA \"{schema}\" FROM PUBLIC"
+                ),
+            ),
+            "owner_direct_schema_usage" => (
+                format!(
+                    "GRANT USAGE ON SCHEMA \"{schema}\" TO PUBLIC; \
+                     REVOKE USAGE ON SCHEMA \"{schema}\" FROM cp_control_plane_owner"
+                ),
+                format!(
+                    "GRANT USAGE ON SCHEMA \"{schema}\" TO cp_control_plane_owner; \
+                     REVOKE USAGE ON SCHEMA \"{schema}\" FROM PUBLIC"
+                ),
+            ),
             "relation_privilege" => (
                 format!("GRANT UPDATE ON \"{schema}\".tenants TO cp_server_runtime"),
                 format!("REVOKE UPDATE ON \"{schema}\".tenants FROM cp_server_runtime"),
+            ),
+            "owner_relation_grant_option" => (
+                format!(
+                    "GRANT SELECT ON \"{schema}\".tenants \
+                     TO cp_control_plane_owner WITH GRANT OPTION"
+                ),
+                format!(
+                    "REVOKE GRANT OPTION FOR SELECT ON \"{schema}\".tenants \
+                     FROM cp_control_plane_owner"
+                ),
             ),
             "sequence_privilege" => (
                 format!(
@@ -438,7 +553,7 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
                 format!("DROP FUNCTION \"{schema}\".baseline_probe()"),
             ),
             "ownership" => (
-                format!("ALTER TABLE \"{schema}\".runners OWNER TO cp_control_plane_owner"),
+                format!("ALTER TABLE \"{schema}\".runners OWNER TO \"{probe}\""),
                 format!(
                     "ALTER TABLE \"{schema}\".runners OWNER TO CURRENT_USER; \
                      REVOKE ALL ON \"{schema}\".runners FROM cp_control_plane_owner; \
@@ -464,6 +579,7 @@ async fn fleet_migration_rejects_every_post_0003_capability_baseline_drift_then_
         raw(&pool, drift).await.expect("inject target-schema drift");
         let rejected = apply_0004_result(&pool, &schema).await.is_err();
         if rejected {
+            assert_new_baseline_drift_remains(&pool, &schema, name, &probe).await;
             assert_failed_0004_preserves_0003_baseline(&pool, &schema).await;
         } else {
             accepted_drift_cases.push(name);

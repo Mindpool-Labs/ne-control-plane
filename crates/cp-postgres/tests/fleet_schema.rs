@@ -1794,10 +1794,14 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn takeover_eligibility_helper_proves_exact_server_side_boundaries() {
     let (pool, schema) = migrated_pool().await;
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner"),
-    )
+    let mut connection = pool
+        .acquire()
+        .await
+        .expect("acquire one connection for internal boundary helper");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner"
+    )))
+    .execute(&mut *connection)
     .await
     .expect("set owner role for internal boundary helper");
     let before_boundary: bool = sqlx::query_scalar(
@@ -1805,7 +1809,7 @@ async fn takeover_eligibility_helper_proves_exact_server_side_boundaries() {
          '2040-01-01 00:00:00+00'::timestamptz, \
          '2040-01-01 00:00:04.999+00'::timestamptz)",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection)
     .await
     .expect("evaluate the exact sub-five-second boundary");
     let at_boundary: bool = sqlx::query_scalar(
@@ -1813,10 +1817,11 @@ async fn takeover_eligibility_helper_proves_exact_server_side_boundaries() {
          '2040-01-01 00:00:00+00'::timestamptz, \
          '2040-01-01 00:00:05+00'::timestamptz)",
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *connection)
     .await
     .expect("evaluate the exact five-second boundary");
-    raw(&pool, "RESET ROLE".to_owned())
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *connection)
         .await
         .expect("reset owner role after internal boundary helper");
     assert!(!before_boundary, "4.999 seconds must remain rate limited");
