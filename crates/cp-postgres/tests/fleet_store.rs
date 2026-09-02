@@ -3083,6 +3083,287 @@ async fn adapter_expiry_recovery_time_is_captured_after_the_recovery_lock() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_tenant_recovery_reclaims_revoked_runner_lease_then_fences_old_runner() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) \
+         VALUES ('runner-b','tenant-a','active',1,1,NULL); \
+         INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) \
+         VALUES (decode(repeat('bc',32),'hex'),'runner-b','tenant-a','active',1,NULL); \
+         SET ROLE cp_control_plane_owner; \
+         INSERT INTO jobs VALUES ('tenant-a','job-tenant-recovery','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create second runner and stranded lease fixture");
+    let principal_a = FleetPrincipal::from_certificate_sha256([0xabu8; 32]);
+    let principal_b = FleetPrincipal::from_certificate_sha256([0xbcu8; 32]);
+    let process_a = "550e8400-e29b-41d4-a716-446655440261";
+    let FleetStoreOutcome::Accepted(first) = store
+        .poll(
+            principal_a,
+            &contract_poll_for_process(process_a, 1, "550e8400-e29b-41d4-a716-446655440262", None),
+        )
+        .await
+        .expect("runner-a leases generation one")
+    else {
+        unreachable!("runner-a receives the fixture lease")
+    };
+    let session_a = response_identifier(
+        serde_json::to_value(first.session).expect("serialize runner-a session"),
+        "session_id",
+    );
+    let lease_a = response_identifier(
+        serde_json::to_value(&first.leases[0]).expect("serialize generation-one lease"),
+        "lease_id",
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE runners SET state = 'revoked', revoked_at = 2 WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a'; \
+         SET ROLE cp_control_plane_owner; \
+         UPDATE job_attempts SET lease_expires_at = clock_timestamp() WHERE lease_id = '{lease_a}'::uuid; \
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("make runner-a unavailable and its lease exactly expired");
+
+    // The production mutation is tenant recovery of another runner's expired
+    // attempt. It must close generation one even though runner-a cannot poll.
+    let FleetStoreOutcome::Accepted(recovered) = store
+        .poll(
+            principal_b,
+            &contract_poll_for_process(
+                "550e8400-e29b-41d4-a716-446655440263",
+                1,
+                "550e8400-e29b-41d4-a716-446655440264",
+                None,
+            ),
+        )
+        .await
+        .expect("runner-b receives a recovery acknowledgement")
+    else {
+        unreachable!("recovery is accepted without a preselected lease")
+    };
+    assert!(recovered.leases.is_empty());
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT (SELECT state FROM jobs WHERE job_id = 'job-tenant-recovery'), \
+                    (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-tenant-recovery')",
+        )
+        .bind(&lease_a)
+        .fetch_one(&pool)
+        .await
+        .expect("read tenant-recovered durable state"),
+        ("ready".to_owned(), "expired".to_owned(), 1),
+        "runner-b reclaims only the expired generation once",
+    );
+    let session_b = response_identifier(
+        serde_json::to_value(recovered.session).expect("serialize runner-b session"),
+        "session_id",
+    );
+    let FleetStoreOutcome::Accepted(second) = store
+        .poll(
+            principal_b,
+            &contract_poll_for_process(
+                "550e8400-e29b-41d4-a716-446655440263",
+                2,
+                "550e8400-e29b-41d4-a716-446655440265",
+                Some((&session_b, 1)),
+            ),
+        )
+        .await
+        .expect("runner-b receives generation two")
+    else {
+        unreachable!("recovered job is assignable on the next contiguous poll")
+    };
+    let lease_b = response_identifier(
+        serde_json::to_value(&second.leases[0]).expect("serialize generation-two lease"),
+        "lease_id",
+    );
+    assert_eq!(second.leases[0].attempt_generation, 2);
+    let before_old_runner_poll: (String, String, i64) = sqlx::query_as(
+        "SELECT (SELECT state FROM jobs WHERE job_id = 'job-tenant-recovery'), \
+                (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
+                (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-tenant-recovery')",
+    )
+    .bind(&lease_b)
+    .fetch_one(&pool)
+    .await
+    .expect("capture generation-two state before old runner attempt");
+    let renewal = format!(
+        r#"[{{"job_id":"job-tenant-recovery","lease_id":"{lease_b}","attempt_generation":2}}]"#
+    );
+    assert_eq!(
+        store
+            .poll(
+                principal_a,
+                &lease_operation_poll_for_process(
+                    process_a,
+                    2,
+                    "550e8400-e29b-41d4-a716-446655440266",
+                    &session_a,
+                    &renewal,
+                    "[]",
+                ),
+            )
+            .await
+            .expect("revoked runner receives a stable rejection"),
+        FleetStoreOutcome::Rejected(FleetStoreRejection::LifecycleDenied),
+        "runner-a cannot renew runner-b's generation two lease",
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT (SELECT state FROM jobs WHERE job_id = 'job-tenant-recovery'), \
+                    (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-tenant-recovery')",
+        )
+        .bind(&lease_b)
+        .fetch_one(&pool)
+        .await
+        .expect("read generation-two state after fenced old runner poll"),
+        before_old_runner_poll,
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn adapter_concurrent_tenant_recovery_expires_one_stranded_attempt_once() {
+    let (store, pool, schema) = migrated_store().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) VALUES \
+             ('runner-b','tenant-a','active',1,1,NULL),('runner-c','tenant-a','active',1,1,NULL); \
+         INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) VALUES \
+             (decode(repeat('bc',32),'hex'),'runner-b','tenant-a','active',1,NULL), \
+             (decode(repeat('cd',32),'hex'),'runner-c','tenant-a','active',1,NULL); \
+         SET ROLE cp_control_plane_owner; \
+         INSERT INTO jobs VALUES ('tenant-a','job-concurrent-recovery','ne.test.job','v1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),2,'ready',NULL); \
+         RESET ROLE"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create concurrent tenant recovery fixture");
+    let process_a = "550e8400-e29b-41d4-a716-446655440267";
+    let FleetStoreOutcome::Accepted(first) = store
+        .poll(
+            FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+            &contract_poll_for_process(process_a, 1, "550e8400-e29b-41d4-a716-446655440268", None),
+        )
+        .await
+        .expect("runner-a leases concurrent recovery generation one")
+    else {
+        unreachable!("runner-a receives the stranded lease")
+    };
+    let lease_a = response_identifier(
+        serde_json::to_value(&first.leases[0]).expect("serialize stranded lease"),
+        "lease_id",
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "UPDATE runners SET state = 'revoked', revoked_at = 2 WHERE tenant_id = 'tenant-a' AND runner_id = 'runner-a'; \
+         SET ROLE cp_control_plane_owner; \
+         UPDATE job_attempts SET lease_expires_at = clock_timestamp() WHERE lease_id = '{lease_a}'::uuid; \
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("strand the exact generation-one lease");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT CREATE ON SCHEMA \"{schema}\" TO cp_control_plane_owner; \
+         SET ROLE cp_control_plane_owner; \
+         CREATE FUNCTION cp_fleet_test_pause_recovery() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_catalog.pg_advisory_xact_lock(731_606); RETURN NEW; END $$; \
+         CREATE TRIGGER cp_fleet_test_pause_recovery \
+         BEFORE UPDATE OF state ON job_attempts FOR EACH ROW \
+         WHEN (NEW.state = 'expired') EXECUTE FUNCTION cp_fleet_test_pause_recovery(); \
+         RESET ROLE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("install a database-controlled recovery update barrier");
+    let mut holder = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect deterministic recovery lock holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; \
+         SELECT pg_catalog.pg_advisory_xact_lock(731_606)"
+    )))
+    .execute(&mut holder)
+    .await
+    .expect("hold the recovery-update advisory barrier");
+    let barrier = Arc::new(Barrier::new(3));
+    let store_b = store.clone();
+    let barrier_b = barrier.clone();
+    let poll_b = tokio::spawn(async move {
+        barrier_b.wait().await;
+        store_b
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xbcu8; 32]),
+                &contract_poll_for_process(
+                    "550e8400-e29b-41d4-a716-446655440269",
+                    1,
+                    "550e8400-e29b-41d4-a716-446655440270",
+                    None,
+                ),
+            )
+            .await
+    });
+    let store_c = store.clone();
+    let barrier_c = barrier.clone();
+    let poll_c = tokio::spawn(async move {
+        barrier_c.wait().await;
+        store_c
+            .poll(
+                FleetPrincipal::from_certificate_sha256([0xcdu8; 32]),
+                &contract_poll_for_process(
+                    "550e8400-e29b-41d4-a716-446655440271",
+                    1,
+                    "550e8400-e29b-41d4-a716-446655440272",
+                    None,
+                ),
+            )
+            .await
+    });
+    barrier.wait().await;
+    wait_for_fleet_poll_lock(&pool).await;
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut holder)
+        .await
+        .expect("release concurrent recovery update barrier");
+    for outcome in [
+        poll_b.await.expect("join runner-b recovery poll"),
+        poll_c.await.expect("join runner-c recovery poll"),
+    ] {
+        let FleetStoreOutcome::Accepted(response) = outcome.expect("recovery poll is accepted")
+        else {
+            unreachable!("recovery callers receive accepted acknowledgements")
+        };
+        assert!(response.leases.is_empty());
+    }
+    // The production mutation is expiry recovery under contention. Only one
+    // transaction may close the one stranded attempt or create another row.
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT (SELECT state FROM jobs WHERE job_id = 'job-concurrent-recovery'), \
+                    (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-concurrent-recovery'), \
+                    (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-concurrent-recovery' AND state = 'expired')",
+        )
+        .bind(&lease_a)
+        .fetch_one(&pool)
+        .await
+        .expect("read concurrently recovered durable state"),
+        ("ready".to_owned(), "expired".to_owned(), 1, 1),
+        "two authorized tenant recoverers advance one expired attempt exactly once",
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_binds_only_validated_authority_values_in_one_database_call() {
     let (pool, schema) = fake_function_pool(json!({
         "status":"accepted", "protocol_version":1,
@@ -3134,6 +3415,30 @@ async fn malformed_database_result_is_a_sanitized_unavailable_error() {
         .await
         .expect_err("malformed store result must fail safely");
 
+    assert_eq!(error, FleetStoreError::Unavailable);
+    assert_eq!(error.to_string(), "fleet store unavailable");
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn zero_expected_sequence_from_database_is_a_sanitized_unavailable_error() {
+    let (pool, schema) = fake_function_pool(json!({
+        "status": "sequence_gap",
+        "expected_sequence": 0
+    }))
+    .await;
+    let store = PostgresFleetStore::new(pool.clone(), settings());
+
+    // The production mutation is accepting a semantically impossible sequence
+    // gap from the database and exposing it through the private store port.
+    let error = store
+        .poll(
+            FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
+            &request(),
+        )
+        .await
+        .expect_err("sequence-gap expected sequence must be positive");
     assert_eq!(error, FleetStoreError::Unavailable);
     assert_eq!(error.to_string(), "fleet store unavailable");
     drop_schema(&pool, &schema).await;

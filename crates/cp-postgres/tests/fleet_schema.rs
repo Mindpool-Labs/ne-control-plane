@@ -2302,7 +2302,7 @@ async fn poll_recovers_only_the_first_32_expired_attempts_in_stable_order() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
-async fn poll_recovery_does_not_mutate_other_runner_or_tenant_attempts() {
+async fn poll_recovery_reclaims_same_tenant_attempts_but_not_other_tenants() {
     let (pool, schema) = migrated_pool().await;
     create_authorized_runner(&pool, &schema).await;
     raw(&pool, format!(
@@ -2343,7 +2343,7 @@ async fn poll_recovery_does_not_mutate_other_runner_or_tenant_attempts() {
             .await
             .unwrap();
     assert_eq!(own, "expired");
-    assert_eq!(same, "leased");
+    assert_eq!(same, "expired");
     assert_eq!(other, "leased");
     drop_schema(&pool, &schema).await;
 }

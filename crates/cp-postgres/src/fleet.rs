@@ -95,12 +95,18 @@ fn parse_poll_outcome(
         .ok_or(FleetStoreError::Unavailable)?;
     match status.as_str() {
         "accepted" => parse_accepted_response(object).map(FleetStoreOutcome::Accepted),
-        "sequence_gap" => Ok(FleetStoreOutcome::Rejected(
-            FleetStoreRejection::SequenceGap {
-                expected_sequence: required_u64(&object, "expected_sequence")?,
-                retry_after_ms: poll_after_ms,
-            },
-        )),
+        "sequence_gap" => {
+            let expected_sequence = required_u64(&object, "expected_sequence")?;
+            if expected_sequence == 0 {
+                return Err(FleetStoreError::Unavailable);
+            }
+            Ok(FleetStoreOutcome::Rejected(
+                FleetStoreRejection::SequenceGap {
+                    expected_sequence,
+                    retry_after_ms: poll_after_ms,
+                },
+            ))
+        }
         "takeover_rate_limited" => Ok(FleetStoreOutcome::Rejected(
             FleetStoreRejection::RateLimited {
                 retry_after_ms: poll_after_ms,

@@ -1006,10 +1006,10 @@ BEGIN
     FOR v_expired IN
         SELECT a.tenant_id, a.job_id, a.attempt_generation, j.max_attempts
         FROM %1$I.job_attempts a JOIN %1$I.jobs j ON j.tenant_id = a.tenant_id AND j.job_id = a.job_id
-        WHERE a.tenant_id = v_tenant_id AND a.runner_id = v_runner_id
-          AND a.state = 'leased' AND a.lease_expires_at <= v_now
+        WHERE a.tenant_id = v_tenant_id AND a.state = 'leased'
+          AND a.lease_expires_at <= v_now
         ORDER BY a.tenant_id, a.job_id, a.attempt_generation
-        FOR UPDATE OF a, j LIMIT 32
+        FOR UPDATE OF a, j SKIP LOCKED LIMIT 32
     LOOP
         UPDATE %1$I.job_attempts SET state = 'expired', closed_at = v_now
         WHERE tenant_id = v_expired.tenant_id AND job_id = v_expired.job_id
