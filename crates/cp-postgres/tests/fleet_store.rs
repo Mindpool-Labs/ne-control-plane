@@ -1258,7 +1258,7 @@ async fn adapter_assignment_failure_rolls_back_capacity_and_lease_state_together
         )
         .await
         .expect_err("post-capacity assignment trigger aborts the real transaction");
-    assert_eq!(error, FleetStoreError::Unavailable);
+    assert_eq!(error, FleetStoreError::Internal);
     assert_eq!(
         sqlx::query_as::<_, (i64, i64, i64, i64, i64, String)>(
             "SELECT (SELECT count(*)::BIGINT FROM runner_process_instances), \
@@ -1373,7 +1373,7 @@ async fn adapter_renewal_is_live_only_and_terminal_report_at_exact_expiry_is_sta
                 ),
             )
             .await,
-        Err(FleetStoreError::Unavailable),
+        Err(FleetStoreError::Internal),
         "completion at exact expiry must not replace the current durable lease state"
     );
     assert_eq!(
@@ -1513,7 +1513,7 @@ async fn adapter_terminal_result_is_idempotent_but_conflicting_result_is_rejecte
                 ),
             )
             .await,
-        Err(FleetStoreError::Unavailable),
+        Err(FleetStoreError::Internal),
         "conflicting terminal result is rejected without replacing the immutable result"
     );
     assert_eq!(
@@ -1765,7 +1765,7 @@ async fn adapter_late_terminal_report_from_expired_generation_cannot_fence_curre
                 )
             )
             .await,
-        Err(FleetStoreError::Unavailable)
+        Err(FleetStoreError::Internal)
     );
     assert_eq!(
         sqlx::query_as::<_, (String, String, i64, i64)>(
@@ -2065,7 +2065,7 @@ async fn adapter_tenant_isolation_hides_and_fences_foreign_job_operations() {
                     ),
                 )
                 .await,
-            Err(FleetStoreError::Unavailable),
+            Err(FleetStoreError::Internal),
             "{name} is rejected without disclosing a foreign ownership detail"
         );
         assert_eq!(
@@ -3004,7 +3004,7 @@ async fn adapter_lease_operation_time_is_captured_after_the_attempt_lock() {
     // locked attempt could renew an already-expired lease and advance sequence.
     assert_eq!(
         renewal.await.expect("join delayed renewal poll"),
-        Err(FleetStoreError::Unavailable)
+        Err(FleetStoreError::Internal)
     );
     assert_eq!(
         sqlx::query_as::<_, (i64, i64, String)>(
@@ -4066,7 +4066,7 @@ async fn poll_binds_only_validated_authority_values_in_one_database_call() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
-async fn malformed_database_result_is_a_sanitized_unavailable_error() {
+async fn malformed_database_result_is_a_sanitized_internal_error() {
     let (pool, schema) = fake_function_pool(json!({"status":"accepted","internal":"secret"})).await;
     let store = PostgresFleetStore::new(pool.clone(), settings());
 
@@ -4078,14 +4078,14 @@ async fn malformed_database_result_is_a_sanitized_unavailable_error() {
         .await
         .expect_err("malformed store result must fail safely");
 
-    assert_eq!(error, FleetStoreError::Unavailable);
-    assert_eq!(error.to_string(), "fleet store unavailable");
+    assert_eq!(error, FleetStoreError::Internal);
+    assert_eq!(error.to_string(), "fleet store internal failure");
     drop_schema(&pool, &schema).await;
 }
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
-async fn zero_expected_sequence_from_database_is_a_sanitized_unavailable_error() {
+async fn zero_expected_sequence_from_database_is_a_sanitized_internal_error() {
     let (pool, schema) = fake_function_pool(json!({
         "status": "sequence_gap",
         "expected_sequence": 0
@@ -4102,7 +4102,7 @@ async fn zero_expected_sequence_from_database_is_a_sanitized_unavailable_error()
         )
         .await
         .expect_err("sequence-gap expected sequence must be positive");
-    assert_eq!(error, FleetStoreError::Unavailable);
-    assert_eq!(error.to_string(), "fleet store unavailable");
+    assert_eq!(error, FleetStoreError::Internal);
+    assert_eq!(error.to_string(), "fleet store internal failure");
     drop_schema(&pool, &schema).await;
 }

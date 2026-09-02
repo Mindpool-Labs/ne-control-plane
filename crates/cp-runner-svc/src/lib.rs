@@ -53,4 +53,7 @@ pub enum FleetServiceError {
     /// The fleet store cannot make an authoritative decision.
     #[error("fleet store is unavailable")]
     Unavailable,
+    /// The fleet store encountered an unexpected or commit-ambiguous fault.
+    #[error("fleet store encountered an internal failure")]
+    Internal,
 }

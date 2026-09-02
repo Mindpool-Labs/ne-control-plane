@@ -37,11 +37,11 @@ impl FleetPollStore for PostgresFleetStore {
                 .bind(Json(request.known_json().clone()))
                 .bind(
                     i32::try_from(self.settings.poll_interval_ms)
-                        .map_err(|_| FleetStoreError::Unavailable)?,
+                        .map_err(|_| FleetStoreError::Internal)?,
                 )
                 .bind(
                     i32::try_from(self.settings.lease_duration_ms)
-                        .map_err(|_| FleetStoreError::Unavailable)?,
+                        .map_err(|_| FleetStoreError::Internal)?,
                 )
                 .bind(self.settings.receipt_retention_seconds)
                 .fetch_one(&self.pool)
@@ -56,13 +56,13 @@ impl FleetPollStore for PostgresFleetStore {
         limits: MaintenanceLimits,
     ) -> Result<MaintenanceResult, FleetStoreError> {
         let result: Json<Value> = sqlx::query_scalar("SELECT cp_fleet_maintain($1, $2, $3, $4)")
-            .bind(i32::try_from(limits.receipt_rows).map_err(|_| FleetStoreError::Unavailable)?)
-            .bind(i32::try_from(limits.other_rows).map_err(|_| FleetStoreError::Unavailable)?)
+            .bind(i32::try_from(limits.receipt_rows).map_err(|_| FleetStoreError::Internal)?)
+            .bind(i32::try_from(limits.other_rows).map_err(|_| FleetStoreError::Internal)?)
             .bind(self.settings.attempt_retention_seconds)
             .bind(
                 self.settings
                     .stale_capacity_after_seconds()
-                    .map_err(|_| FleetStoreError::Unavailable)?,
+                    .map_err(|_| FleetStoreError::Internal)?,
             )
             .fetch_one(&self.pool)
             .await
@@ -78,7 +78,13 @@ fn database_failure(error: sqlx::Error) -> FleetStoreError {
     {
         return FleetStoreError::Unavailable;
     }
-    FleetStoreError::Unavailable
+    match error {
+        sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => FleetStoreError::Unavailable,
+        _ => FleetStoreError::Internal,
+    }
 }
 
 fn parse_poll_outcome(
@@ -88,17 +94,17 @@ fn parse_poll_outcome(
     let mut object = result
         .as_object()
         .cloned()
-        .ok_or(FleetStoreError::Unavailable)?;
+        .ok_or(FleetStoreError::Internal)?;
     let status = object
         .remove("status")
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
-        .ok_or(FleetStoreError::Unavailable)?;
+        .ok_or(FleetStoreError::Internal)?;
     match status.as_str() {
         "accepted" => parse_accepted_response(object).map(FleetStoreOutcome::Accepted),
         "sequence_gap" => {
             let expected_sequence = required_u64(&object, "expected_sequence")?;
             if expected_sequence == 0 {
-                return Err(FleetStoreError::Unavailable);
+                return Err(FleetStoreError::Internal);
             }
             Ok(FleetStoreOutcome::Rejected(
                 FleetStoreRejection::SequenceGap {
@@ -127,18 +133,18 @@ fn parse_poll_outcome(
         "unavailable" => Ok(FleetStoreOutcome::Rejected(
             FleetStoreRejection::Unavailable,
         )),
-        _ => Err(FleetStoreError::Unavailable),
+        _ => Err(FleetStoreError::Internal),
     }
 }
 
 fn parse_accepted_response(
     object: Map<String, Value>,
 ) -> Result<FleetPollResponse, FleetStoreError> {
-    serde_json::from_value(Value::Object(object)).map_err(|_| FleetStoreError::Unavailable)
+    serde_json::from_value(Value::Object(object)).map_err(|_| FleetStoreError::Internal)
 }
 
 fn parse_maintenance_result(result: Value) -> Result<MaintenanceResult, FleetStoreError> {
-    let object = result.as_object().ok_or(FleetStoreError::Unavailable)?;
+    let object = result.as_object().ok_or(FleetStoreError::Internal)?;
     Ok(MaintenanceResult {
         receipts_deleted: required_u32(object, "receipts_deleted")?,
         attempts_deleted: required_u32(object, "attempts_deleted")?,
@@ -155,9 +161,23 @@ fn required_u64(object: &Map<String, Value>, key: &str) -> Result<u64, FleetStor
     object
         .get(key)
         .and_then(Value::as_u64)
-        .ok_or(FleetStoreError::Unavailable)
+        .ok_or(FleetStoreError::Internal)
 }
 
 fn required_u32(object: &Map<String, Value>, key: &str) -> Result<u32, FleetStoreError> {
-    u32::try_from(required_u64(object, key)?).map_err(|_| FleetStoreError::Unavailable)
+    u32::try_from(required_u64(object, key)?).map_err(|_| FleetStoreError::Internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FleetStoreError, database_failure};
+
+    /// This catches classifying an I/O failure after the authoritative poll
+    /// call as retryable availability even though its commit state is unknown.
+    #[test]
+    fn post_query_io_failure_is_an_internal_store_fault() {
+        let error = sqlx::Error::Io(std::io::Error::other("connection lost after query"));
+
+        assert_eq!(database_failure(error), FleetStoreError::Internal);
+    }
 }

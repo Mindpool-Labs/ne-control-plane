@@ -106,6 +106,27 @@ impl FleetPollStore for LifecycleStore {
     }
 }
 
+#[derive(Debug)]
+struct InternalFailureStore;
+
+#[async_trait::async_trait]
+impl FleetPollStore for InternalFailureStore {
+    async fn poll(
+        &self,
+        _principal: cp_runner_svc::FleetPrincipal,
+        _request: &cp_runner_svc::ValidatedFleetPoll,
+    ) -> Result<FleetStoreOutcome, FleetStoreError> {
+        Err(FleetStoreError::Internal)
+    }
+
+    async fn maintain(
+        &self,
+        _limits: MaintenanceLimits,
+    ) -> Result<MaintenanceResult, FleetStoreError> {
+        Err(FleetStoreError::Internal)
+    }
+}
+
 fn app_with_store(store: Arc<dyn FleetPollStore>, auth: AuthMode) -> axum::Router {
     cp_api::router(AppState::with_authorizer_and_fleet(
         Arc::new(SoftwareKmsBackend::new(Zeroizing::new([42u8; 32]))),
@@ -455,6 +476,23 @@ async fn internal_fleet_error_is_a_sanitized_retryable_protocol_response() {
     assert_eq!(body["expected_sequence"], Value::Null);
     assert_eq!(body["retry_after_ms"], Value::Null);
     assert_eq!(body["supported_protocol"], Value::Null);
+}
+
+/// This catches collapsing a commit-ambiguous store failure into retryable
+/// availability. The actual handler path must expose only `500 INTERNAL`.
+#[tokio::test]
+async fn unexpected_store_failure_maps_to_sanitized_internal_through_the_route() {
+    let app = app_with_store(Arc::new(InternalFailureStore), AuthMode::MutualTls)
+        .layer(Extension(ClientPrincipal::from_fingerprint([7; 32])));
+    let (status, error, headers) =
+        send(app, fleet_post(Body::from(valid_poll().to_string()))).await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(error["code"], "INTERNAL");
+    assert_eq!(error["expected_sequence"], Value::Null);
+    assert_eq!(error["retry_after_ms"], Value::Null);
+    assert_eq!(error["supported_protocol"], Value::Null);
+    assert!(headers.get(axum::http::header::RETRY_AFTER).is_none());
 }
 
 /// This catches a future job-intake route becoming reachable through the fleet

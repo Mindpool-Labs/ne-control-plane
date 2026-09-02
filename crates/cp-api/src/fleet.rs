@@ -74,7 +74,7 @@ impl From<FleetServiceError> for FleetHttpError {
             FleetServiceError::SessionFenced => Self::SessionFenced,
             FleetServiceError::LifecycleDenied => Self::LifecycleDenied,
             FleetServiceError::Unavailable => Self::Unavailable,
-            FleetServiceError::InvalidSettings => Self::Internal,
+            FleetServiceError::Internal | FleetServiceError::InvalidSettings => Self::Internal,
         }
     }
 }

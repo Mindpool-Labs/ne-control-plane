@@ -203,6 +203,9 @@ pub enum FleetStoreError {
     /// The authoritative store cannot be reached or queried safely.
     #[error("fleet store unavailable")]
     Unavailable,
+    /// The store encountered an unexpected or malformed authoritative result.
+    #[error("fleet store internal failure")]
+    Internal,
 }
 
 /// Private port for authoritative fleet lifecycle, sessions, receipts, and leases.
@@ -238,8 +241,7 @@ impl FleetService {
     ///
     /// # Errors
     ///
-    /// Returns a typed store rejection or unavailable outcome without parsing
-    /// diagnostic text.
+    /// Returns a typed store rejection without parsing diagnostic text.
     pub async fn poll(
         &self,
         principal: FleetPrincipal,
@@ -249,11 +251,18 @@ impl FleetService {
             .store
             .poll(principal, request)
             .await
-            .map_err(|_| FleetServiceError::Unavailable)?
+            .map_err(map_store_error)?
         {
             FleetStoreOutcome::Accepted(response) => Ok(response),
             FleetStoreOutcome::Rejected(rejection) => Err(map_rejection(rejection)),
         }
+    }
+}
+
+fn map_store_error(error: FleetStoreError) -> FleetServiceError {
+    match error {
+        FleetStoreError::Unavailable => FleetServiceError::Unavailable,
+        FleetStoreError::Internal => FleetServiceError::Internal,
     }
 }
 
