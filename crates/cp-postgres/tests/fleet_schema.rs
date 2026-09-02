@@ -1712,9 +1712,9 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
         &schema,
         basic_poll_sql(
             "11",
-            "c2",
+            "c5",
             "00000000-0000-4000-8000-000000000121",
-            "00000000-0000-4000-8000-000000000123",
+            "00000000-0000-4000-8000-000000000126",
             1,
             None,
         ),
@@ -1748,8 +1748,39 @@ async fn poll_enforces_first_sequence_exact_replay_and_forward_sequence_rules() 
         ),
     )
     .await
-    .expect("forward gap is permitted");
-    assert!(forward.contains("accepted"));
+    .expect("forward gap returns a stable result");
+    assert!(forward.contains("sequence_gap"));
+    assert!(forward.contains("expected_sequence"));
+    let missing = runtime_poll(
+        &pool,
+        &schema,
+        basic_poll_sql(
+            "11",
+            "c2",
+            "00000000-0000-4000-8000-000000000121",
+            "00000000-0000-4000-8000-000000000123",
+            2,
+            Some((&session_id, 1)),
+        ),
+    )
+    .await
+    .expect("missing sequence commits");
+    assert!(missing.contains("accepted"));
+    let forward = runtime_poll(
+        &pool,
+        &schema,
+        basic_poll_sql(
+            "11",
+            "c3",
+            "00000000-0000-4000-8000-000000000121",
+            "00000000-0000-4000-8000-000000000124",
+            3,
+            Some((&session_id, 1)),
+        ),
+    )
+    .await
+    .expect("pending forward request succeeds after the missing sequence");
+    assert!(forward.contains("accepted"), "{forward}");
     let forward_state = durable_poll_state(&pool, &schema).await;
 
     let exact = runtime_poll(
@@ -2082,8 +2113,15 @@ async fn poll_lifecycle_precedes_replay_and_suspension_is_sanitized() {
         .expect("lifecycle result precedes receipt replay");
         assert!(response.contains(expected), "{name}: {response}");
         if name == "suspended_runner" {
-            assert!(!response.contains("session_id"));
-            assert!(!response.contains("leases"));
+            let value: serde_json::Value =
+                serde_json::from_str(&response).expect("suspended acknowledgement has JSON shape");
+            assert_eq!(value["protocol_version"], 1);
+            assert_eq!(value["request_id"], request_id);
+            assert_eq!(value["accepted_sequence"], 1);
+            assert_eq!(value["replay_status"], "suspended_ack");
+            assert_eq!(value["leases"], serde_json::json!([]));
+            assert!(value.get("terminal_reports").is_none());
+            assert!(value.get("result").is_none());
         }
         assert_eq!(
             durable_poll_state(&pool, &schema).await,
@@ -2357,11 +2395,13 @@ async fn exact_retry_replays_live_immutable_result_core() {
         .fetch_one(&pool)
         .await
         .expect("read response replay status");
-    let response_core: String = sqlx::query_scalar("SELECT ($1::jsonb - 'replay_status')::TEXT")
-        .bind(&response)
-        .fetch_one(&pool)
-        .await
-        .expect("remove response replay overlay");
+    let response_core: String = sqlx::query_scalar(
+        "SELECT ($1::jsonb - ARRAY['replay_status', 'server_time_unix_ms'])::TEXT",
+    )
+    .bind(&response)
+    .fetch_one(&pool)
+    .await
+    .expect("remove response replay and fresh-time overlays");
     let stored_core: String = sqlx::query_scalar(
         "SELECT (result_core - 'replay_status')::TEXT FROM runner_poll_receipts",
     )
@@ -2370,6 +2410,13 @@ async fn exact_retry_replays_live_immutable_result_core() {
     .expect("remove stored replay status");
     assert_eq!(stored_replay_status, "fresh");
     assert_eq!(response_replay_status, "replayed");
+    let response_time: i64 =
+        sqlx::query_scalar("SELECT ($1::jsonb ->> 'server_time_unix_ms')::BIGINT")
+            .bind(&response)
+            .fetch_one(&pool)
+            .await
+            .expect("replay supplies fresh post-lock server time");
+    assert!(response_time > 0);
     assert_eq!(response_core, stored_core);
     assert_ne!(response, stored, "response overlays immutable result core");
     let after: String = sqlx::query_scalar(

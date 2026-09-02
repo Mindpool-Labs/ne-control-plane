@@ -17,6 +17,12 @@ impl FleetPrincipal {
         Self(value)
     }
 
+    /// Return the verified certificate digest for the private store boundary.
+    #[must_use]
+    pub const fn certificate_sha256(self) -> [u8; 32] {
+        self.0
+    }
+
     /// Require a production certificate fingerprint before a fleet poll.
     ///
     /// # Errors
@@ -354,6 +360,16 @@ mod tests {
         assert_eq!(
             FleetPrincipal::try_from_certificate_sha256(None),
             Err(FleetServiceError::CertificateRequired)
+        );
+    }
+
+    #[test]
+    fn principal_exposes_the_verified_certificate_digest_to_the_store_boundary() {
+        let digest = [0xabu8; 32];
+
+        assert_eq!(
+            FleetPrincipal::from_certificate_sha256(digest).certificate_sha256(),
+            digest
         );
     }
 
