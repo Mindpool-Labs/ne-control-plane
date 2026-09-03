@@ -12,8 +12,22 @@ use std::{
 
 use anyhow::Result;
 use axum::{Extension, Router, response::IntoResponse, routing::get};
-use cp_api::auth::ClientPrincipal;
-use cp_server::{Readiness, build_server_tls, serve_mtls, serve_probes};
+use cp_api::fleet::{FleetPollObservation, FleetPollOutcome};
+use cp_api::{
+    AppState,
+    auth::{AuthMode, ClientPrincipal},
+    authorization::InMemoryDevelopmentAuthorizer,
+    replay::InMemoryNonceStore,
+};
+use cp_kms::{BindingContext, KmsBackend, KmsError, WrappedDek};
+use cp_runner_svc::{
+    FleetPollStore, FleetService, FleetStoreError, FleetStoreOutcome, MaintenanceLimits,
+    MaintenanceResult,
+};
+use cp_server::{
+    Component, ComponentReadiness, FleetMetrics, Readiness, build_server_tls,
+    serve::production_router, serve_mtls, serve_probes, serve_probes_with_metrics,
+};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, date_time_ymd,
@@ -30,6 +44,54 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use zeroize::Zeroizing;
+
+#[derive(Debug)]
+struct UnavailableKms {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl KmsBackend for UnavailableKms {
+    async fn wrap(
+        &self,
+        _dek: &Zeroizing<[u8; 32]>,
+        _ctx: &BindingContext<'_>,
+    ) -> Result<WrappedDek, KmsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(KmsError::Unavailable("test transit unavailable".to_owned()))
+    }
+
+    async fn unwrap(
+        &self,
+        _wrapped: &WrappedDek,
+        _ctx: &BindingContext<'_>,
+    ) -> Result<Zeroizing<[u8; 32]>, KmsError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(KmsError::Unavailable("test transit unavailable".to_owned()))
+    }
+}
+
+#[derive(Debug)]
+struct UnavailableFleetStore;
+
+#[async_trait::async_trait]
+impl FleetPollStore for UnavailableFleetStore {
+    async fn poll(
+        &self,
+        _principal: cp_runner_svc::FleetPrincipal,
+        _request: &cp_runner_svc::ValidatedFleetPoll,
+    ) -> Result<FleetStoreOutcome, FleetStoreError> {
+        Err(FleetStoreError::Unavailable)
+    }
+
+    async fn maintain(
+        &self,
+        _limits: MaintenanceLimits,
+    ) -> Result<MaintenanceResult, FleetStoreError> {
+        Err(FleetStoreError::Unavailable)
+    }
+}
 
 struct TestCertificates {
     directory: TempDir,
@@ -166,6 +228,26 @@ async fn get_response(mut stream: TlsStream<TcpStream>) -> Result<String> {
     Ok(response)
 }
 
+async fn request_response(mut stream: TlsStream<TcpStream>, request: &str) -> Result<String> {
+    stream.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    Ok(response)
+}
+
+async fn probe_response(address: SocketAddr, path: &str) -> Result<String> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    Ok(response)
+}
+
 async fn request_is_rejected(address: SocketAddr, config: Arc<ClientConfig>) -> Result<bool> {
     let Ok(stream) = tls_connect(address, config).await else {
         return Ok(true);
@@ -224,6 +306,112 @@ async fn valid_client_reaches_handler() -> Result<()> {
 
     shutdown_tx.send(()).unwrap();
     server.await??;
+    Ok(())
+}
+
+/// Transit readiness is a key-release dependency, not a listener or fleet
+/// dependency. This runs the production router through both real listeners
+/// with one injected unavailable KMS boundary and an authoritative fleet port.
+#[tokio::test]
+async fn transit_outage_keeps_fleet_listener_and_readiness_independent() -> Result<()> {
+    let certificates = TestCertificates::new()?;
+    let kms_calls = Arc::new(AtomicUsize::new(0));
+    let app = production_router(AppState::with_authorizer_and_fleet(
+        Arc::new(UnavailableKms {
+            calls: Arc::clone(&kms_calls),
+        }),
+        Arc::new(InMemoryNonceStore::new()),
+        AuthMode::MutualTls,
+        Arc::new(InMemoryDevelopmentAuthorizer::new()),
+        Arc::new(FleetService::new(Arc::new(UnavailableFleetStore))),
+        Arc::new(|| 1_700_000_010),
+    ));
+    let readiness = Readiness::default();
+    readiness.publish_components(ComponentReadiness::all().with(Component::Transit, false));
+    let metrics = Arc::new(FleetMetrics::default());
+
+    let api_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let api_address = api_listener.local_addr()?;
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let probe_address = probe_listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let api = tokio::spawn({
+        let tls = certificates.server_tls()?;
+        async move {
+            serve_mtls(
+                api_listener,
+                tls,
+                app,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+                Duration::from_secs(1),
+                1024,
+                Duration::from_secs(15),
+            )
+            .await
+        }
+    });
+    let (probe_shutdown_tx, probe_shutdown_rx) = oneshot::channel();
+    let probes = tokio::spawn(serve_probes_with_metrics(
+        probe_listener,
+        readiness.clone(),
+        metrics,
+        async move {
+            let _ = probe_shutdown_rx.await;
+        },
+    ));
+
+    assert!(
+        probe_response(probe_address, "/readyz/fleet")
+            .await?
+            .starts_with("HTTP/1.1 200")
+    );
+    for path in ["/readyz/key-release", "/readyz"] {
+        assert!(
+            probe_response(probe_address, path)
+                .await?
+                .starts_with("HTTP/1.1 503")
+        );
+    }
+
+    let poll = r#"{"protocol":{"min_version":1,"max_version":1},"process_instance_id":"550e8400-e29b-41d4-a716-446655440000","session":null,"request_id":"550e8400-e29b-41d4-a716-446655440001","sequence":1,"capacity":{"revision":1,"configured_workspace_ceiling":1,"registered_workspaces":0,"resident_workspaces":0,"runnable_workspaces":0,"allocated_cpu_millicores":0,"allocated_memory_bytes":0,"warm_pool_reserved_slots":0,"profiles":[],"operations":[]},"supported_contracts":[],"renewals":[],"releases":[],"terminal_reports":[]}"#;
+    let fleet_response = request_response(
+        tls_connect(
+            api_address,
+            certificates.client_config(&certificates.valid_client),
+        )
+        .await?,
+        &format!(
+            "POST /v1/fleet/poll HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{poll}",
+            poll.len()
+        ),
+    )
+    .await?;
+    assert!(
+        fleet_response.starts_with("HTTP/1.1 503"),
+        "{fleet_response}"
+    );
+    assert_eq!(kms_calls.load(Ordering::SeqCst), 0);
+
+    readiness.set_transit_ready(true);
+    for path in ["/readyz/fleet", "/readyz/key-release", "/readyz"] {
+        assert!(
+            probe_response(probe_address, path)
+                .await?
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+
+    shutdown_tx.send(()).unwrap();
+    probe_shutdown_tx.send(()).unwrap();
+    // Listener shutdown semantics have dedicated coverage below. Abort these
+    // test fixtures after their routing assertions so a keep-alive socket can
+    // never obscure the dependency-isolation result.
+    api.abort();
+    probes.abort();
+    let _ = api.await;
+    let _ = probes.await;
     Ok(())
 }
 
@@ -660,4 +848,50 @@ async fn probe_listener_is_separate_from_mtls_api_listener() -> Result<()> {
     api.await??;
     probes.await??;
     Ok(())
+}
+
+#[test]
+fn fleet_metrics_render_fixed_prometheus_buckets_without_identity_labels() {
+    let metrics = FleetMetrics::default();
+    let _ = metrics.record_observation(
+        FleetPollObservation::new(FleetPollOutcome::AcceptedFresh),
+        Duration::from_millis(10),
+    );
+    let _ = metrics.record_observation(
+        FleetPollObservation::new(FleetPollOutcome::RetriedReplayed),
+        Duration::from_millis(600),
+    );
+    metrics.record_maintenance_success(MaintenanceResult {
+        active_sessions: 3,
+        stale_capacity_rows: 2,
+        current_leases: 1,
+        dead_letter_jobs: 4,
+        ..Default::default()
+    });
+    metrics.record_maintenance_failure();
+    let rendered = metrics.render();
+    for marker in [
+        "cp_fleet_polls_accepted_total 1",
+        "cp_fleet_polls_retried_total 1",
+        "cp_fleet_polls_failed_total 0",
+        "cp_fleet_poll_latency_milliseconds_bucket{le=\"10\"} 1",
+        "cp_fleet_poll_latency_milliseconds_bucket{le=\"+Inf\"} 2",
+        "cp_fleet_poll_latency_milliseconds_count 2",
+        "cp_fleet_poll_latency_milliseconds_sum 610",
+        "cp_fleet_active_sessions 3",
+        "cp_fleet_dead_letter_jobs 4",
+    ] {
+        assert!(rendered.contains(marker), "missing {marker}: {rendered}");
+    }
+    for forbidden in [
+        "tenant",
+        "runner",
+        "job_id",
+        "session",
+        "lease",
+        "certificate",
+        "url",
+    ] {
+        assert!(!rendered.contains(&format!("{{{forbidden}=")), "{rendered}");
+    }
 }

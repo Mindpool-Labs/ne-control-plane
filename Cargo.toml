@@ -14,6 +14,7 @@ members = [
   "crates/cp-attestation",
   "crates/cp-kms",
   "crates/cp-postgres",
+  "crates/cp-runner-svc",
   "crates/cp-server",
 ]
 
@@ -31,14 +32,18 @@ publish = false
 # This is the permitted direction and the reason the control plane is Rust: the
 # audited `verify_against_policy` is linked directly rather than reached through
 # a vendored WASM artifact. Pin by rev; bump deliberately.
-ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "1fd805dc1c49fec900243f3059718baab497a4b4" }
+ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "d07f85c6b601b6ff1ced31ca43509753f30a65df" }
 
 # Sealed-snapshot DEK wrap/unwrap (AES-256-GCM + AAD binding to snapshot_id /
 # manifest hash / policy hash). `default-features = false` is load-bearing:
 # ne-seal's default `orchestration` feature pulls in tokio+reqwest for its
 # HTTP *client* path, which the control plane (the server) does not need —
 # only the ungated `kek` and `types` modules are consumed here.
-ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "1fd805dc1c49fec900243f3059718baab497a4b4", default-features = false }
+ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "d07f85c6b601b6ff1ced31ca43509753f30a65df", default-features = false }
+
+# Fleet wire protocol shared with the Apache-2.0 runtime. This is a one-way
+# Apache -> BSL dependency; no control-plane crate is used by the runtime.
+ne-protocol = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "d07f85c6b601b6ff1ced31ca43509753f30a65df" }
 
 # Async runtime.
 tokio = { version = "1.43", features = ["full"] }

@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 cp-attestation = { path = "../cp-attestation" }
 cp-kms = { path = "../cp-kms" }
+cp-runner-svc = { path = "../cp-runner-svc" }
 
 axum = { workspace = true }
 tower-http = { workspace = true }
@@ -24,6 +25,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 zeroize = { workspace = true }
 async-trait = { workspace = true }
+ne-protocol = { workspace = true }
 # Constant-time bearer-token comparison. A byte-by-byte `==` on a secret leaks
 # the matching prefix length through timing.
 subtle = "2.6"
