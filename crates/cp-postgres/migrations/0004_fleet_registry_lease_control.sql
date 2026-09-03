@@ -163,7 +163,8 @@ BEGIN
           AND NOT (
               (privilege.grantee = relation_row.relowner AND NOT privilege.is_grantable
                AND privilege.privilege_type IN (
-                   'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'))
+                   'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER',
+                   'MAINTAIN'))
               OR (privilege.grantee = v_runtime_role_oid AND NOT privilege.is_grantable AND (
                   (privilege.privilege_type = 'SELECT' AND relation_row.relname IN (
                       '_sqlx_migrations', 'tenants', 'runners', 'runner_certificates',

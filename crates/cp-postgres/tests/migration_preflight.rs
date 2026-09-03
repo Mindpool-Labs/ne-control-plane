@@ -125,6 +125,69 @@ async fn drop_schema(pool: &PgPool, schema: &str) {
         .expect("remove isolated preflight schema");
 }
 
+/// PostgreSQL 17 expands a table owner's implicit default ACL with MAINTAIN.
+/// 0004 must accept only that owner-derived privilege and keep both capability
+/// roles unable to MAINTAIN baseline relations before ownership transfer.
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn postgres_17_owner_default_maintain_acl_is_the_only_accepted_baseline_difference() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean PostgreSQL 17 catalog cluster");
+    let schema = unique_name("cp_fleet_postgres_17_maintain");
+
+    create_capability_roles(&pool).await;
+    create_schema_through_0003(&pool, &schema).await;
+
+    let owner_maintain: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_class c \
+         CROSS JOIN LATERAL pg_catalog.aclexplode( \
+             COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner)) \
+         ) a \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND c.relkind = 'r' \
+           AND a.grantee = c.relowner \
+           AND a.privilege_type = 'MAINTAIN' \
+           AND NOT a.is_grantable",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect owner MAINTAIN default ACL rows");
+    assert_eq!(
+        owner_maintain, 8,
+        "each retained 0003 table has owner MAINTAIN"
+    );
+
+    let capability_maintain: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_class c \
+         CROSS JOIN LATERAL pg_catalog.aclexplode( \
+             COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner)) \
+         ) a \
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND c.relkind = 'r' \
+           AND a.grantee IN ( \
+               SELECT oid FROM pg_catalog.pg_roles \
+               WHERE rolname IN ('cp_server_runtime', 'cp_control_plane_owner') \
+           ) \
+           AND a.privilege_type = 'MAINTAIN'",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect capability-role MAINTAIN ACL rows");
+    assert_eq!(
+        capability_maintain, 0,
+        "capability roles never receive MAINTAIN"
+    );
+
+    apply_0004(&pool, &schema).await;
+    assert_exact_fleet_acl_inventory(&pool, &schema).await;
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
+}
+
 fn assert_rejected(error: String, expected: &str) {
     assert!(
         error.contains(expected),

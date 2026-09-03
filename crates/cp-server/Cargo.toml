@@ -49,5 +49,6 @@ tempfile = { workspace = true }
 ed25519-dalek = { workspace = true }
 ne-attestation = { workspace = true }
 ne-seal = { workspace = true, default-features = false, features = ["orchestration"] }
+ne-protocol = { workspace = true }
 p384 = "0.13"
 rsa = "0.9"

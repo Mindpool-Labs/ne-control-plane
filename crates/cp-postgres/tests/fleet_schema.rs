@@ -35,6 +35,13 @@ async fn raw(pool: &PgPool, sql: String) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+async fn raw_connection(connection: &mut PgConnection, sql: String) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 async fn migrated_pool() -> (PgPool, String) {
     let schema = unique_schema();
     let connection_schema = schema.clone();
@@ -1379,59 +1386,74 @@ async fn same_tenant_runners_skip_locked_candidates_without_duplicate_leases() {
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
 async fn poll_applies_terminal_reports_before_new_assignment() {
     let (pool, schema) = migrated_pool().await;
-    create_authorized_runner(&pool, &schema).await;
-    raw(&pool, format!(
-        "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner; \
-         INSERT INTO jobs (tenant_id, job_id, contract_id, contract_version, payload_sha256, required_slots, priority, ready_at, max_attempts, state, closed_at) \
-         VALUES ('tenant-a', 'job-report', 'ne.test.job', 'v1', decode(repeat('33', 32), 'hex'), 1, 10, clock_timestamp(), 2, 'ready', NULL); RESET ROLE"
-    )).await.unwrap();
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
+    let mut connection = pool.acquire().await.unwrap();
+    let outcome: Result<(String, String, String), sqlx::Error> = async {
+        raw_connection(
+            &mut connection,
+            format!(
+                "RESET ROLE; SET search_path TO \"{schema}\"; \
+                 INSERT INTO tenants (tenant_id, state, created_at, disabled_at) \
+                 VALUES ('tenant-a', 'active', 1, NULL), ('tenant-b', 'active', 1, NULL); \
+                 INSERT INTO runners (runner_id, tenant_id, state, created_at, updated_at, revoked_at) \
+                 VALUES ('runner-a', 'tenant-a', 'active', 1, 1, NULL), \
+                        ('runner-b', 'tenant-b', 'active', 1, 1, NULL); \
+                 INSERT INTO runner_certificates (certificate_sha256, runner_id, tenant_id, state, created_at, revoked_at) \
+                 VALUES (decode(repeat('11', 32), 'hex'), 'runner-a', 'tenant-a', 'active', 1, NULL); \
+                 SET ROLE cp_control_plane_owner; \
+                 INSERT INTO jobs (tenant_id, job_id, contract_id, contract_version, payload_sha256, required_slots, priority, ready_at, max_attempts, state, closed_at) \
+                 VALUES ('tenant-a', 'job-report', 'ne.test.job', 'v1', decode(repeat('33', 32), 'hex'), 1, 10, clock_timestamp(), 2, 'ready', NULL); \
+                 RESET ROLE; SET ROLE cp_server_runtime"
+            ),
+        )
+        .await?;
+        let first: String = sqlx::query_scalar(sqlx::AssertSqlSafe(
+            "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('55',32),'hex'),'{\"protocol\":{\"min_version\":1,\"max_version\":1},\"process_instance_id\":\"00000000-0000-4000-8000-000000000021\",\"session\":null,\"request_id\":\"00000000-0000-4000-8000-000000000022\",\"sequence\":1,\"capacity\":{\"revision\":1,\"configured_workspace_ceiling\":1,\"registered_workspaces\":0,\"resident_workspaces\":0,\"runnable_workspaces\":0,\"allocated_cpu_millicores\":0,\"allocated_memory_bytes\":0,\"warm_pool_reserved_slots\":0,\"profiles\":[\"standard\"],\"operations\":[\"create\"]},\"supported_contracts\":[{\"id\":\"ne.test.job\",\"version\":\"v1\"}],\"renewals\":[],\"releases\":[],\"terminal_reports\":[]}'::jsonb,5000,15000,600)::text".to_owned(),
+        ))
+        .fetch_one(&mut *connection)
+        .await?;
+        raw_connection(&mut connection, "RESET ROLE".to_owned()).await?;
+        let session_id: String =
+            sqlx::query_scalar("SELECT session_id::TEXT FROM runner_sessions WHERE closed_at IS NULL")
+                .fetch_one(&mut *connection)
+                .await?;
+        let lease_id: String =
+            sqlx::query_scalar("SELECT lease_id::TEXT FROM job_attempts WHERE state = 'leased'")
+                .fetch_one(&mut *connection)
+                .await?;
+        raw_connection(&mut connection, "SET ROLE cp_server_runtime".to_owned()).await?;
+        let second_sql = format!(
+            "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('66',32),'hex'),'{{\"protocol\":{{\"min_version\":1,\"max_version\":1}},\"process_instance_id\":\"00000000-0000-4000-8000-000000000021\",\"session\":{{\"session_id\":\"{session_id}\",\"generation\":1}},\"request_id\":\"00000000-0000-4000-8000-000000000023\",\"sequence\":2,\"capacity\":{{\"revision\":2,\"configured_workspace_ceiling\":1,\"registered_workspaces\":0,\"resident_workspaces\":0,\"runnable_workspaces\":0,\"allocated_cpu_millicores\":0,\"allocated_memory_bytes\":0,\"warm_pool_reserved_slots\":0,\"profiles\":[\"standard\"],\"operations\":[\"create\"]}},\"supported_contracts\":[{{\"id\":\"ne.test.job\",\"version\":\"v1\"}}],\"renewals\":[],\"releases\":[],\"terminal_reports\":[{{\"job_id\":\"job-report\",\"lease_id\":\"{lease_id}\",\"attempt_generation\":1,\"outcome\":\"failed_retryable\",\"result_code\":\"RETRYABLE\",\"cpu_milliseconds\":1,\"output_bytes\":2}}]}}'::jsonb,5000,15000,600)::text"
+        );
+        let _: String = sqlx::query_scalar(sqlx::AssertSqlSafe(second_sql))
+            .fetch_one(&mut *connection)
+            .await?;
+        raw_connection(&mut connection, "RESET ROLE".to_owned()).await?;
+        let state: String = sqlx::query_scalar("SELECT state FROM jobs WHERE job_id = 'job-report'")
+            .fetch_one(&mut *connection)
+            .await?;
+        let attempt_state: String =
+            sqlx::query_scalar("SELECT state FROM job_attempts WHERE job_id = 'job-report'")
+                .fetch_one(&mut *connection)
+                .await?;
+        Ok((first, state, attempt_state))
+    }
+    .await;
+    let cleanup = raw_connection(
+        &mut connection,
+        format!("RESET ROLE; SET search_path TO \"{schema}\""),
     )
-    .await
-    .unwrap();
-    let first: String = sqlx::query_scalar(sqlx::AssertSqlSafe(
-        "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('55',32),'hex'),'{\"protocol\":{\"min_version\":1,\"max_version\":1},\"process_instance_id\":\"00000000-0000-4000-8000-000000000021\",\"session\":null,\"request_id\":\"00000000-0000-4000-8000-000000000022\",\"sequence\":1,\"capacity\":{\"revision\":1,\"configured_workspace_ceiling\":1,\"registered_workspaces\":0,\"resident_workspaces\":0,\"runnable_workspaces\":0,\"allocated_cpu_millicores\":0,\"allocated_memory_bytes\":0,\"warm_pool_reserved_slots\":0,\"profiles\":[\"standard\"],\"operations\":[\"create\"]},\"supported_contracts\":[{\"id\":\"ne.test.job\",\"version\":\"v1\"}],\"renewals\":[],\"releases\":[],\"terminal_reports\":[]}'::jsonb,5000,15000,600)::text".to_owned()
-    )).fetch_one(&pool).await.unwrap();
+    .await;
+    drop(connection);
+    drop_schema(&pool, &schema).await;
+
+    cleanup.expect("reset runtime role after terminal-report poll");
+    let (first, state, attempt_state) = outcome.unwrap();
     assert!(first.contains("job-report"));
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
-    let session_id: String =
-        sqlx::query_scalar("SELECT session_id::TEXT FROM runner_sessions WHERE closed_at IS NULL")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let lease_id: String =
-        sqlx::query_scalar("SELECT lease_id::TEXT FROM job_attempts WHERE state = 'leased'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    raw(&pool, "SET ROLE cp_server_runtime".to_owned())
-        .await
-        .unwrap();
-    let second_sql = format!(
-        "SELECT cp_fleet_poll(decode(repeat('11',32),'hex'),decode(repeat('66',32),'hex'),'{{\"protocol\":{{\"min_version\":1,\"max_version\":1}},\"process_instance_id\":\"00000000-0000-4000-8000-000000000021\",\"session\":{{\"session_id\":\"{session_id}\",\"generation\":1}},\"request_id\":\"00000000-0000-4000-8000-000000000023\",\"sequence\":2,\"capacity\":{{\"revision\":2,\"configured_workspace_ceiling\":1,\"registered_workspaces\":0,\"resident_workspaces\":0,\"runnable_workspaces\":0,\"allocated_cpu_millicores\":0,\"allocated_memory_bytes\":0,\"warm_pool_reserved_slots\":0,\"profiles\":[\"standard\"],\"operations\":[\"create\"]}},\"supported_contracts\":[{{\"id\":\"ne.test.job\",\"version\":\"v1\"}}],\"renewals\":[],\"releases\":[],\"terminal_reports\":[{{\"job_id\":\"job-report\",\"lease_id\":\"{lease_id}\",\"attempt_generation\":1,\"outcome\":\"failed_retryable\",\"result_code\":\"RETRYABLE\",\"cpu_milliseconds\":1,\"output_bytes\":2}}]}}'::jsonb,5000,15000,600)::text"
-    );
-    let _: String = sqlx::query_scalar(sqlx::AssertSqlSafe(second_sql))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
-    let state: String = sqlx::query_scalar("SELECT state FROM jobs WHERE job_id = 'job-report'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     assert_eq!(
         state, "ready",
         "retryable report makes the job ready after processing"
     );
-    let attempt_state: String =
-        sqlx::query_scalar("SELECT state FROM job_attempts WHERE job_id = 'job-report'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
     assert_eq!(attempt_state, "failed_retryable");
-    drop_schema(&pool, &schema).await;
 }
 
 #[tokio::test]

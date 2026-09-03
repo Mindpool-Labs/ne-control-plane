@@ -1,0 +1,6 @@
+# Load-only override. `scripts/test-integration.sh` adds this file only when
+# CP_TEST_FLEET_LOAD=1; ordinary integration remains unconstrained.
+services:
+  postgres:
+    cpus: 4
+    mem_limit: 8g

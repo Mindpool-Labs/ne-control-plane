@@ -480,6 +480,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ne-attestation",
+ "ne-protocol",
  "ne-seal",
  "p384",
  "rand 0.8.7",
