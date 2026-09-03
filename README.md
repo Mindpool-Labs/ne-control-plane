@@ -207,11 +207,31 @@ Run the live local proof with:
 sh scripts/test-integration.sh
 ```
 
-The script creates short-lived PostgreSQL and OpenBao credentials, masks them
+The fleet load wrapper is separate and opt-in. It never runs from the normal
+integration command:
+
+```sh
+RUN_FLEET_LOAD=1 FLEET_LOAD_PROFILE=smoke sh scripts/test-fleet-load.sh
+```
+
+The `smoke` profile proves the two-process mTLS and PostgreSQL plumbing only.
+Its output is explicitly not release load evidence. The release profile is
+reserved for a separately authorized 75-minute measured run:
+
+```sh
+RUN_FLEET_LOAD=1 FLEET_LOAD_PROFILE=release sh scripts/test-fleet-load.sh
+```
+
+Each opt-in run writes a bounded, redacted JSON report only in its protected
+temporary test directory. The wrapper verifies it and cleanup removes it with
+the temporary credentials, containers, network, volumes, and image.
+
+The script creates short-lived PostgreSQL 17 and OpenBao credentials, masks them
 in GitHub Actions, and removes its scoped containers and temporary files when
 it exits. It proves the v2 mTLS path, restart durability, denied release after
 revocation on a retained TLS connection, KMS and PostgreSQL outage atomicity,
-and one immutable binding winner under a controlled race. This is local,
+one immutable binding winner under a controlled race, and a real fleet mTLS
+and PostgreSQL lifecycle test. This is local,
 production-shaped evidence, not a full control-plane GA or a production
 deployment validation.
 

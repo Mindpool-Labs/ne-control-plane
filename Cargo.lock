@@ -365,9 +365,11 @@ dependencies = [
  "base64",
  "cp-attestation",
  "cp-kms",
+ "cp-runner-svc",
  "ed25519-dalek",
  "http-body-util",
  "ne-attestation",
+ "ne-protocol",
  "p384",
  "rand 0.8.7",
  "rcgen",
@@ -431,14 +433,30 @@ dependencies = [
  "base64",
  "cp-api",
  "cp-attestation",
+ "cp-runner-svc",
  "ed25519-dalek",
  "ne-attestation",
+ "ne-protocol",
  "p384",
  "rand 0.8.7",
  "rcgen",
  "rsa",
+ "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
+name = "cp-runner-svc"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "ne-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
 ]
@@ -448,6 +466,7 @@ name = "cp-server"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64",
  "clap",
@@ -455,11 +474,13 @@ dependencies = [
  "cp-attestation",
  "cp-kms",
  "cp-postgres",
+ "cp-runner-svc",
  "ed25519-dalek",
  "http-body-util",
  "hyper",
  "hyper-util",
  "ne-attestation",
+ "ne-protocol",
  "ne-seal",
  "p384",
  "rand 0.8.7",
@@ -1493,7 +1514,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 [[package]]
 name = "ne-attestation"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=1fd805dc1c49fec900243f3059718baab497a4b4#1fd805dc1c49fec900243f3059718baab497a4b4"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=d07f85c6b601b6ff1ced31ca43509753f30a65df#d07f85c6b601b6ff1ced31ca43509753f30a65df"
 dependencies = [
  "base64",
  "ecdsa",
@@ -1512,7 +1533,7 @@ dependencies = [
 [[package]]
 name = "ne-protocol"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=1fd805dc1c49fec900243f3059718baab497a4b4#1fd805dc1c49fec900243f3059718baab497a4b4"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=d07f85c6b601b6ff1ced31ca43509753f30a65df#d07f85c6b601b6ff1ced31ca43509753f30a65df"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1524,12 +1545,13 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tonic-build",
+ "uuid",
 ]
 
 [[package]]
 name = "ne-seal"
 version = "0.2.0"
-source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=1fd805dc1c49fec900243f3059718baab497a4b4#1fd805dc1c49fec900243f3059718baab497a4b4"
+source = "git+https://github.com/Mindpool-Labs/ne-enclave.git?rev=d07f85c6b601b6ff1ced31ca43509753f30a65df#d07f85c6b601b6ff1ced31ca43509753f30a65df"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -3096,6 +3118,18 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
+
+[[package]]
+name = "uuid"
+version = "1.23.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf80a72845275afea99e7f2b434723d3bc7e38470fcd1c7ed39a599c73319a53"
+dependencies = [
+ "getrandom 0.4.3",
+ "js-sys",
+ "serde_core",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "valuable"

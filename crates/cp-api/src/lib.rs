@@ -34,11 +34,13 @@
 pub mod auth;
 pub mod authorization;
 pub mod error;
+pub mod fleet;
 pub mod replay;
 pub mod seal;
 pub mod state;
 
 use axum::Router;
+use axum::middleware::map_response;
 use axum::routing::post;
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -84,16 +86,32 @@ pub fn router_with_mode(state: AppState, mode: RouterMode) -> Router {
     // accidental migration-mode flag cannot widen an mTLS production router.
     let expose_v1 = mode == RouterMode::DevelopmentMigration && state.auth.is_development();
     let router = Router::new()
-        .route("/v2/seal/wrap-dek", post(seal::wrap_dek))
-        .route("/v2/seal/release-dek", post(seal::release_dek));
+        .route(
+            "/v1/fleet/poll",
+            post(fleet::poll)
+                .route_layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+                .route_layer(map_response(fleet::normalize_payload_too_large)),
+        )
+        .route(
+            "/v2/seal/wrap-dek",
+            post(seal::wrap_dek).route_layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+        )
+        .route(
+            "/v2/seal/release-dek",
+            post(seal::release_dek).route_layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+        );
     let router = if expose_v1 {
         router
-            .route("/v1/seal/wrap-dek", post(seal::wrap_dek))
-            .route("/v1/seal/release-dek", post(seal::release_dek))
+            .route(
+                "/v1/seal/wrap-dek",
+                post(seal::wrap_dek).route_layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            )
+            .route(
+                "/v1/seal/release-dek",
+                post(seal::release_dek).route_layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            )
     } else {
         router
     };
-    router
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-        .with_state(state)
+    router.with_state(state)
 }

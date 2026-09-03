@@ -9,12 +9,146 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use cp_api::authorization::TenantId;
 use cp_kms::TransitConfig;
 use reqwest::Url;
 use zeroize::Zeroizing;
 
 const API_BIND: &str = "0.0.0.0:8443";
 const PROBE_BIND: &str = "127.0.0.1:8081";
+const DEFAULT_FLEET_POLL_INTERVAL_MS: u32 = 10_000;
+const DEFAULT_FLEET_LEASE_DURATION_MS: u32 = 30_000;
+const DEFAULT_FLEET_RECEIPT_RETENTION_SECONDS: i64 = 900;
+const DEFAULT_FLEET_ATTEMPT_RETENTION_SECONDS: i64 = 604_800;
+
+/// Bounded settings shared by fleet polling and database maintenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetSettings {
+    /// Nominal runner polling cadence.
+    pub poll_interval_ms: u32,
+    /// Authoritative lease lifetime.
+    pub lease_duration_ms: u32,
+    /// Retention period for accepted-poll receipts.
+    pub receipt_retention_seconds: i64,
+    /// Retention period for attempt records.
+    pub attempt_retention_seconds: i64,
+    /// Capacity staleness threshold derived from the polling cadence.
+    pub stale_capacity_after_seconds: i32,
+}
+
+impl FleetSettings {
+    /// Return the reviewed operational defaults.
+    #[must_use]
+    pub const fn defaults() -> Self {
+        Self {
+            poll_interval_ms: DEFAULT_FLEET_POLL_INTERVAL_MS,
+            lease_duration_ms: DEFAULT_FLEET_LEASE_DURATION_MS,
+            receipt_retention_seconds: DEFAULT_FLEET_RECEIPT_RETENTION_SECONDS,
+            attempt_retention_seconds: DEFAULT_FLEET_ATTEMPT_RETENTION_SECONDS,
+            stale_capacity_after_seconds: 30,
+        }
+    }
+
+    /// Parse an all-or-nothing environment setting set.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable configuration error for missing companions, malformed
+    /// values, unsupported bounds, or an invalid timing relationship.
+    pub fn from_values(
+        poll_interval_ms: Option<&str>,
+        lease_duration_ms: Option<&str>,
+        receipt_retention_seconds: Option<&str>,
+        attempt_retention_seconds: Option<&str>,
+    ) -> Result<Self> {
+        let values = [
+            poll_interval_ms,
+            lease_duration_ms,
+            receipt_retention_seconds,
+            attempt_retention_seconds,
+        ];
+        if values.iter().all(Option::is_none) {
+            return Ok(Self::defaults());
+        }
+        if values.iter().any(Option::is_none) {
+            bail!("fleet settings must be set together");
+        }
+        let poll_interval_ms = parse_fleet_u32(poll_interval_ms, "fleet poll interval")?;
+        let lease_duration_ms = parse_fleet_u32(lease_duration_ms, "fleet lease duration")?;
+        let receipt_retention_seconds =
+            parse_fleet_i64(receipt_retention_seconds, "fleet receipt retention")?;
+        let attempt_retention_seconds =
+            parse_fleet_i64(attempt_retention_seconds, "fleet attempt retention")?;
+        if !(5_000..=60_000).contains(&poll_interval_ms)
+            || !(15_000..=300_000).contains(&lease_duration_ms)
+            || !(900..=3_600).contains(&receipt_retention_seconds)
+            || !(86_400..=2_592_000).contains(&attempt_retention_seconds)
+            || u64::from(lease_duration_ms)
+                < u64::from(poll_interval_ms)
+                    .checked_mul(3)
+                    .ok_or_else(|| anyhow::anyhow!("fleet timing was invalid"))?
+            || receipt_retention_seconds < 600
+        {
+            bail!("fleet settings were invalid");
+        }
+        let stale_capacity_after_seconds = i32::try_from(
+            u64::from(poll_interval_ms)
+                .checked_mul(9)
+                .and_then(|value| value.checked_add(4_999))
+                .ok_or_else(|| anyhow::anyhow!("fleet timing was invalid"))?
+                / 5_000,
+        )
+        .map_err(|_| anyhow::anyhow!("fleet timing was invalid"))?
+        .max(30);
+        Ok(Self {
+            poll_interval_ms,
+            lease_duration_ms,
+            receipt_retention_seconds,
+            attempt_retention_seconds,
+            stale_capacity_after_seconds,
+        })
+    }
+
+    fn from_environment() -> Result<Self> {
+        let poll_interval_ms = std::env::var("NE_CP_FLEET_POLL_INTERVAL_MS").ok();
+        let lease_duration_ms = std::env::var("NE_CP_FLEET_LEASE_DURATION_MS").ok();
+        let receipt_retention_seconds = std::env::var("NE_CP_FLEET_RECEIPT_RETENTION_SECONDS").ok();
+        let attempt_retention_seconds = std::env::var("NE_CP_FLEET_ATTEMPT_RETENTION_SECONDS").ok();
+        Self::from_values(
+            poll_interval_ms.as_deref(),
+            lease_duration_ms.as_deref(),
+            receipt_retention_seconds.as_deref(),
+            attempt_retention_seconds.as_deref(),
+        )
+    }
+
+    /// Convert the reviewed server settings into the one fleet-store setting
+    /// object used by PostgreSQL composition.
+    #[must_use]
+    pub const fn to_store_settings(self) -> cp_runner_svc::FleetStoreSettings {
+        cp_runner_svc::FleetStoreSettings {
+            poll_interval_ms: self.poll_interval_ms,
+            lease_duration_ms: self.lease_duration_ms,
+            receipt_retention_seconds: self.receipt_retention_seconds,
+            attempt_retention_seconds: self.attempt_retention_seconds,
+            stale_capacity_after_seconds: self.stale_capacity_after_seconds,
+        }
+    }
+}
+
+fn parse_fleet_u32(value: Option<&str>, name: &str) -> Result<u32> {
+    value
+        .ok_or_else(|| anyhow::anyhow!("fleet settings must be set together"))?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{name} was invalid"))
+}
+
+fn parse_fleet_i64(value: Option<&str>, name: &str) -> Result<i64> {
+    value
+        .ok_or_else(|| anyhow::anyhow!("fleet settings must be set together"))?
+        .parse()
+        .map_err(|_| anyhow::anyhow!("{name} was invalid"))
+}
 
 /// Control-plane process command line.
 #[derive(Parser)]
@@ -106,13 +240,62 @@ impl Cli {
             | Command::Runner(_)
             | Command::Certificate(_)
             | Command::Binding(_)
-            | Command::Grant(_) => Ok(AdminConfig {
-                database_url_file: required_file(admin_database_url_file, "admin database URL")?,
-                command,
-            }),
+            | Command::Grant(_) => {
+                validate_administrative_tenant_ids(&command)?;
+                Ok(AdminConfig {
+                    database_url_file: required_file(
+                        admin_database_url_file,
+                        "admin database URL",
+                    )?,
+                    command,
+                })
+            }
             _ => bail!("administrative configuration requires an administrative command"),
         }
     }
+}
+
+fn validate_administrative_tenant_ids(command: &Command) -> Result<()> {
+    let tenant_id = match command {
+        Command::Tenant(TenantArgs {
+            action: TenantAction::Create { tenant_id } | TenantAction::Disable { tenant_id },
+        })
+        | Command::Runner(RunnerArgs {
+            action:
+                RunnerAction::Enroll(EnrollArgs { tenant_id, .. })
+                | RunnerAction::Drain { tenant_id, .. }
+                | RunnerAction::Attestation(RunnerAttestationArgs {
+                    action: RunnerAttestationAction::Bind(BindAttestationArgs { tenant_id, .. }),
+                }),
+        })
+        | Command::Certificate(CertificateArgs {
+            action: CertificateAction::Rotate { tenant_id, .. },
+        })
+        | Command::Binding(BindingArgs {
+            action: BindingAction::Revoke { tenant_id, .. },
+        })
+        | Command::Grant(GrantArgs {
+            action: GrantAction::Create(GrantCreateArgs { tenant_id, .. }),
+        }) => Some(tenant_id),
+        Command::Runner(RunnerArgs {
+            action:
+                RunnerAction::Suspend { .. }
+                | RunnerAction::Activate { .. }
+                | RunnerAction::Revoke { .. },
+        })
+        | Command::Certificate(CertificateArgs {
+            action: CertificateAction::Revoke { .. },
+        })
+        | Command::Grant(GrantArgs {
+            action: GrantAction::Revoke { .. },
+        })
+        | Command::Migrate(_)
+        | Command::Serve(_) => None,
+    };
+    if tenant_id.is_some_and(|tenant_id| TenantId::new(tenant_id.to_owned()).is_err()) {
+        bail!("tenant identifier was invalid");
+    }
+    Ok(())
 }
 
 /// Control-plane process actions.
@@ -188,6 +371,15 @@ pub enum RunnerAction {
     Enroll(EnrollArgs),
     /// Add a verified replacement attestation identity for an enrolled runner.
     Attestation(RunnerAttestationArgs),
+    /// Stop new fleet work for an active runner while allowing it to drain.
+    Drain {
+        /// Tenant that owns the runner.
+        #[arg(long)]
+        tenant_id: String,
+        /// Runner identifier.
+        #[arg(long)]
+        runner_id: String,
+    },
     /// Suspend an active runner.
     Suspend {
         /// Runner identifier.
@@ -523,8 +715,10 @@ impl ServeArgs {
                 shutdown_drain_timeout: Duration::from_secs(self.shutdown_drain_timeout_seconds),
                 readiness_interval: Duration::from_secs(self.readiness_interval_seconds),
                 transit_mode: None,
+                fleet_settings: FleetSettings::defaults(),
             });
         }
+        let fleet_settings = FleetSettings::from_environment()?;
         let database_url_file = required_file(database_url_file, "database URL")?;
         let transit_token_file = required_file(self.transit_token_file, "Transit token")?;
         let transit_ca_cert_file = self.transit_ca_cert_file.map(SecretFile::new);
@@ -560,6 +754,7 @@ impl ServeArgs {
             shutdown_drain_timeout: Duration::from_secs(self.shutdown_drain_timeout_seconds),
             readiness_interval: Duration::from_secs(self.readiness_interval_seconds),
             transit_mode: Some(transit_mode),
+            fleet_settings,
         })
     }
 }
@@ -601,6 +796,8 @@ pub struct ServeConfig {
     pub readiness_interval: Duration,
     /// Transport security mode used for Transit.
     pub transit_mode: Option<TransitMode>,
+    /// Validated fleet timing and retention settings.
+    pub fleet_settings: FleetSettings,
 }
 
 impl fmt::Debug for ServeConfig {

@@ -3,6 +3,10 @@
 use std::sync::Arc;
 
 use cp_kms::KmsBackend;
+use cp_runner_svc::{
+    FleetPollStore, FleetService, FleetStoreError, FleetStoreOutcome, MaintenanceLimits,
+    MaintenanceResult,
+};
 
 use crate::auth::AuthMode;
 use crate::auth::ClientPrincipal;
@@ -34,6 +38,9 @@ pub struct AppState {
     pub authorizer: Arc<dyn RunnerAuthorizer>,
     /// Current time, injectable.
     pub now: NowFn,
+    /// Authoritative fleet-poll service. Legacy construction denies all polls
+    /// until server composition supplies the PostgreSQL-backed implementation.
+    pub fleet: Arc<FleetService>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -43,6 +50,7 @@ impl std::fmt::Debug for AppState {
             .field("nonces", &self.nonces)
             .field("auth", &self.auth)
             .field("authorizer", &self.authorizer)
+            .field("fleet", &"<redacted>")
             .finish_non_exhaustive()
     }
 }
@@ -68,12 +76,33 @@ impl AppState {
         authorizer: Arc<dyn RunnerAuthorizer>,
         now: NowFn,
     ) -> Self {
+        Self::with_authorizer_and_fleet(
+            kms,
+            nonces,
+            auth,
+            authorizer,
+            Arc::new(FleetService::new(Arc::new(DenyAllFleetStore))),
+            now,
+        )
+    }
+
+    /// Assemble handler state with durable authorization and fleet services.
+    #[must_use]
+    pub fn with_authorizer_and_fleet(
+        kms: Arc<dyn KmsBackend>,
+        nonces: Arc<dyn NonceStore>,
+        auth: AuthMode,
+        authorizer: Arc<dyn RunnerAuthorizer>,
+        fleet: Arc<FleetService>,
+        now: NowFn,
+    ) -> Self {
         Self {
             kms,
             nonces,
             auth,
             authorizer,
             now,
+            fleet,
         }
     }
 }
@@ -81,6 +110,28 @@ impl AppState {
 /// Safe default for legacy construction until the server wires its durable store.
 #[derive(Debug)]
 struct DenyAllAuthorizer;
+
+/// Safe default until server composition supplies the authoritative fleet store.
+#[derive(Debug)]
+struct DenyAllFleetStore;
+
+#[async_trait::async_trait]
+impl FleetPollStore for DenyAllFleetStore {
+    async fn poll(
+        &self,
+        _principal: cp_runner_svc::FleetPrincipal,
+        _request: &cp_runner_svc::ValidatedFleetPoll,
+    ) -> Result<FleetStoreOutcome, FleetStoreError> {
+        Err(FleetStoreError::Unavailable)
+    }
+
+    async fn maintain(
+        &self,
+        _limits: MaintenanceLimits,
+    ) -> Result<MaintenanceResult, FleetStoreError> {
+        Err(FleetStoreError::Unavailable)
+    }
+}
 
 #[async_trait::async_trait]
 impl RunnerAuthorizer for DenyAllAuthorizer {

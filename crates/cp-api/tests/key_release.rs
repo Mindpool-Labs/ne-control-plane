@@ -724,6 +724,35 @@ struct FailingUnwrapKms {
     unwrap_calls: Arc<AtomicUsize>,
 }
 
+#[derive(Debug)]
+struct UnavailableUnwrapKms {
+    inner: SoftwareKmsBackend,
+    unwrap_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl KmsBackend for UnavailableUnwrapKms {
+    async fn wrap(
+        &self,
+        dek: &Zeroizing<[u8; 32]>,
+        ctx: &BindingContext<'_>,
+    ) -> Result<WrappedDek, KmsError> {
+        self.inner.wrap(dek, ctx).await
+    }
+
+    async fn unwrap(
+        &self,
+        wrapped: &WrappedDek,
+        ctx: &BindingContext<'_>,
+    ) -> Result<Zeroizing<[u8; 32]>, KmsError> {
+        self.unwrap_calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.inner.unwrap(wrapped, ctx).await?;
+        Err(KmsError::Unavailable(
+            "controlled Transit outage".to_owned(),
+        ))
+    }
+}
+
 #[async_trait::async_trait]
 impl KmsBackend for FailingUnwrapKms {
     async fn wrap(
@@ -1139,6 +1168,66 @@ async fn release_order_preserves_nonce_and_kms_boundaries() {
     .await;
     assert_eq!(spent_status, StatusCode::FORBIDDEN, "{spent_body}");
     assert_eq!(spent_body["reason"], "nonce_replay");
+    assert_eq!(unwrap_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A remote KMS outage has one stable public response on both seal paths; its
+/// backend diagnostic must never reach the caller.
+#[tokio::test]
+async fn kms_outage_is_sanitized_for_wrap_and_release() {
+    let wrap_authorizer = Arc::new(ControlledAuthorizer::default());
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let wrap_app = controlled_app(
+        Arc::new(FailingWrapKms {
+            inner: SoftwareKmsBackend::new(Zeroizing::new([42u8; 32])),
+            calls: Arc::clone(&wrap_calls),
+        }),
+        Arc::new(InMemoryNonceStore::new()),
+        wrap_authorizer,
+    );
+    let (wrap_status, wrap_body) = send(
+        &wrap_app,
+        post("/v2/seal/wrap-dek", Some(TOKEN), wrap_body([0x7c; 32], 300)),
+    )
+    .await;
+    assert_eq!(wrap_status, StatusCode::SERVICE_UNAVAILABLE, "{wrap_body}");
+    assert_eq!(wrap_body["reason"], "service unavailable");
+    assert!(!wrap_body.to_string().contains("controlled"));
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 1);
+
+    let authorizer = Arc::new(ControlledAuthorizer::default());
+    let setup = controlled_app(
+        Arc::new(SoftwareKmsBackend::new(Zeroizing::new([42u8; 32]))),
+        Arc::new(InMemoryNonceStore::new()),
+        Arc::clone(&authorizer),
+    );
+    let (wrapped, wrap_nonce) = wrap(&setup, [0x7d; 32]).await;
+    let unwrap_calls = Arc::new(AtomicUsize::new(0));
+    let release_app = controlled_app(
+        Arc::new(UnavailableUnwrapKms {
+            inner: SoftwareKmsBackend::new(Zeroizing::new([42u8; 32])),
+            unwrap_calls: Arc::clone(&unwrap_calls),
+        }),
+        Arc::new(InMemoryNonceStore::new()),
+        authorizer,
+    );
+    let (ev, nonce) = evidence_with(vec![3u8; 32], &signing_key());
+    let (release_status, release_body) = send(
+        &release_app,
+        post(
+            "/v2/seal/release-dek",
+            Some(TOKEN),
+            release_body(&wrapped, &wrap_nonce, &ev, &nonce, 300),
+        ),
+    )
+    .await;
+    assert_eq!(
+        release_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{release_body}"
+    );
+    assert_eq!(release_body["reason"], "service unavailable");
+    assert!(!release_body.to_string().contains("controlled"));
     assert_eq!(unwrap_calls.load(Ordering::SeqCst), 1);
 }
 

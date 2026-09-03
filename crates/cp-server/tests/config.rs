@@ -8,7 +8,11 @@ use axum::{
     http::{Request, StatusCode},
 };
 use clap::Parser;
-use cp_server::{Cli, Readiness, probe_router};
+use cp_api::fleet::{FleetPollObservation, FleetPollOutcome};
+use cp_server::{
+    Cli, Component, ComponentReadiness, FleetMetrics, FleetSettings, Readiness, probe_router,
+    probe_router_with_metrics,
+};
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
@@ -151,6 +155,18 @@ fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
         [
             "cp-server",
             "runner",
+            "drain",
+            "--admin-database-url-file",
+            "/admin-db",
+            "--tenant-id",
+            "tenant-1",
+            "--runner-id",
+            "runner-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "runner",
             "suspend",
             "--database-url-file",
             "/db",
@@ -246,6 +262,32 @@ fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
         .as_slice(),
     ] {
         assert!(Cli::try_parse_from(arguments).is_ok(), "{arguments:?}");
+    }
+}
+
+/// Administrative tenant text is validated while converting the CLI, before
+/// the command can read a database URL, open a connection, or report success.
+#[test]
+fn administrative_config_rejects_control_character_tenant_text_before_execution() {
+    for tenant_id in ["tenant\nnext", "tenant\u{1}control"] {
+        let result = Cli::try_parse_from([
+            "cp-server",
+            "runner",
+            "drain",
+            "--admin-database-url-file",
+            "/path-that-must-not-be-read",
+            "--tenant-id",
+            tenant_id,
+            "--runner-id",
+            "runner-1",
+        ])
+        .unwrap()
+        .into_admin_config();
+
+        assert_eq!(
+            result.map(|_| ()).map_err(|error| error.to_string()),
+            Err("tenant identifier was invalid".to_owned())
+        );
     }
 }
 
@@ -531,6 +573,48 @@ fn serve_defaults_match_operational_limits() {
     assert_eq!(cfg.connection_limit, 1024);
     assert_eq!(cfg.shutdown_drain_timeout, Duration::from_secs(30));
     assert_eq!(cfg.readiness_interval, Duration::from_secs(30));
+    assert_eq!(cfg.fleet_settings, FleetSettings::defaults());
+}
+
+#[test]
+fn fleet_settings_enforce_bounded_values_and_derived_staleness() {
+    assert_eq!(
+        FleetSettings::from_values(None, None, None, None).unwrap(),
+        FleetSettings::defaults()
+    );
+    let floor = FleetSettings::from_values(Some("5000"), Some("15000"), Some("900"), Some("86400"))
+        .unwrap();
+    assert_eq!(floor.stale_capacity_after_seconds, 30);
+    let maximum =
+        FleetSettings::from_values(Some("60000"), Some("180000"), Some("3600"), Some("2592000"))
+            .unwrap();
+    assert_eq!(maximum.stale_capacity_after_seconds, 108);
+    assert_eq!(
+        maximum.to_store_settings().stale_capacity_after_seconds,
+        108
+    );
+
+    for values in [
+        (Some("4999"), Some("15000"), Some("900"), Some("86400")),
+        (Some("5000"), Some("14999"), Some("900"), Some("86400")),
+        (Some("5000"), Some("15000"), Some("899"), Some("86400")),
+        (Some("5000"), Some("15000"), Some("900"), Some("86399")),
+        (Some("5000"), None, Some("900"), Some("86400")),
+        (
+            Some("not-a-number"),
+            Some("15000"),
+            Some("900"),
+            Some("86400"),
+        ),
+        (
+            Some("18446744073709551616"),
+            Some("15000"),
+            Some("900"),
+            Some("86400"),
+        ),
+    ] {
+        assert!(FleetSettings::from_values(values.0, values.1, values.2, values.3).is_err());
+    }
 }
 
 #[test]
@@ -606,6 +690,9 @@ async fn aggregate_probes_return_only_their_required_status() {
     );
 
     readiness.set_postgres_ready(true);
+    readiness.set_tls_ready(true);
+    readiness.set_fleet_schema_ready(true);
+    readiness.set_attestation_ready(true);
     readiness.set_transit_ready(true);
     let ready = router
         .oneshot(
@@ -626,5 +713,126 @@ async fn aggregate_probes_return_only_their_required_status() {
             .to_bytes()
             .as_ref(),
         b"{\"status\":\"ready\"}"
+    );
+}
+
+#[tokio::test]
+async fn component_probes_keep_fleet_independent_from_transit() {
+    for (readiness, uri, expected) in [
+        (
+            ComponentReadiness::all().with(Component::Transit, false),
+            "/readyz/fleet",
+            StatusCode::OK,
+        ),
+        (
+            ComponentReadiness::all().with(Component::Postgres, false),
+            "/readyz/fleet",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            ComponentReadiness::all().with(Component::Tls, false),
+            "/readyz/fleet",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            ComponentReadiness::all().with(Component::FleetSchema, false),
+            "/readyz/fleet",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            ComponentReadiness::all().with(Component::Attestation, false),
+            "/readyz/key-release",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            ComponentReadiness::all().with(Component::Transit, false),
+            "/readyz/key-release",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let readiness_state = Readiness::default();
+        readiness_state.publish_components(readiness);
+        let router = probe_router(readiness_state);
+        let response = router
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn transit_recovery_changes_only_key_release_readiness() {
+    let readiness = Readiness::default();
+    readiness.publish_components(ComponentReadiness::all());
+    readiness.set_transit_ready(false);
+    let router = probe_router(readiness.clone());
+    for uri in ["/readyz/fleet", "/livez"] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz/key-release")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    readiness.set_transit_ready(true);
+    assert_eq!(
+        router
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz/key-release")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn metrics_are_available_only_from_the_probe_router() {
+    let metrics = std::sync::Arc::new(FleetMetrics::default());
+    let _ = metrics.record_observation(
+        FleetPollObservation::new(FleetPollOutcome::RejectedValidation),
+        Duration::from_millis(1),
+    );
+    let router = probe_router_with_metrics(Readiness::default(), metrics);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .starts_with(b"cp_fleet_polls_accepted_total")
     );
 }

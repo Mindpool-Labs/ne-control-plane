@@ -12,6 +12,9 @@ publish.workspace = true
 [dependencies]
 cp-api = { path = "../cp-api" }
 cp-attestation = { path = "../cp-attestation" }
+cp-runner-svc = { path = "../cp-runner-svc" }
+ne-protocol = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
