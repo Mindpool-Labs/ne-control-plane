@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Reject private strategy references
         run: sh scripts/check-public-boundary.sh
+      - name: Test public boundary guard
+        run: sh scripts/test-public-boundary.sh
 
   license-check:
     name: license check (cargo-deny)
