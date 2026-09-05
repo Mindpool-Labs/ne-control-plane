@@ -3,8 +3,8 @@
 //! Hosts the HTTP endpoints for sealed-snapshot key release. The release path
 //! delegates its decision to `cp-attestation` and its key handling to `cp-kms`.
 //!
-//! Only the sealed-snapshot key release is implemented so far. The runner job
-//! poll, the operator endpoints, and the gRPC surface are not started.
+//! The sealed-snapshot key release and the runner fleet poll are implemented.
+//! Operator HTTP endpoints and the gRPC surface are not started.
 //!
 //! # What this crate is responsible for
 //!

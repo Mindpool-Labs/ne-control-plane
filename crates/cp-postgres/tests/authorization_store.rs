@@ -240,6 +240,9 @@ async fn preprovisioned_no_createrole_member_migrates_without_leaving_owner_sche
          IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cp_control_plane_owner') THEN \
              CREATE ROLE cp_control_plane_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; \
          END IF; \
+         IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'cp_job_management') THEN \
+             CREATE ROLE cp_job_management NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; \
+         END IF; \
          END $$",
     )
     .execute(&admin)
@@ -263,6 +266,12 @@ async fn preprovisioned_no_createrole_member_migrates_without_leaving_owner_sche
     .execute(&admin)
     .await
     .expect("grant owner membership");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT cp_job_management TO \"{role}\""
+    )))
+    .execute(&admin)
+    .await
+    .expect("grant job management membership");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "GRANT cp_control_plane_owner TO \"{probe_role}\""
     )))

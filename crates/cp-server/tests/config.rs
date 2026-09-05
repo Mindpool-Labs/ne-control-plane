@@ -265,6 +265,129 @@ fn enrollment_and_lifecycle_commands_parse_with_their_required_identifiers() {
     }
 }
 
+#[test]
+fn job_commands_parse_with_exact_required_fields_and_admin_url() {
+    for arguments in [
+        [
+            "cp-server",
+            "job",
+            "submit",
+            "--admin-database-url-file",
+            "/admin-db",
+            "--tenant-id",
+            "tenant-a",
+            "--input-file",
+            "/job.json",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "job",
+            "show",
+            "--admin-database-url-file",
+            "/admin-db",
+            "--tenant-id",
+            "tenant-a",
+            "--job-id",
+            "job-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "job",
+            "cancel",
+            "--admin-database-url-file",
+            "/admin-db",
+            "--tenant-id",
+            "tenant-a",
+            "--job-id",
+            "job-1",
+            "--reason",
+            "operator request",
+        ]
+        .as_slice(),
+    ] {
+        assert!(
+            Cli::try_parse_from(arguments)
+                .unwrap()
+                .into_admin_config()
+                .is_ok(),
+            "{arguments:?}"
+        );
+    }
+
+    for arguments in [
+        ["cp-server", "job", "submit", "--tenant-id", "tenant-a"].as_slice(),
+        ["cp-server", "job", "show", "--tenant-id", "tenant-a"].as_slice(),
+        [
+            "cp-server",
+            "job",
+            "cancel",
+            "--tenant-id",
+            "tenant-a",
+            "--job-id",
+            "job-1",
+        ]
+        .as_slice(),
+    ] {
+        assert!(Cli::try_parse_from(arguments).is_err(), "{arguments:?}");
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "cp-server",
+            "job",
+            "show",
+            "--database-url-file",
+            "/serve-db",
+            "--tenant-id",
+            "tenant-a",
+            "--job-id",
+            "job-1",
+        ])
+        .unwrap()
+        .into_admin_config()
+        .is_err()
+    );
+}
+
+#[test]
+fn job_identifiers_fail_before_the_admin_secret_file_is_read() {
+    for arguments in [
+        [
+            "cp-server",
+            "job",
+            "show",
+            "--admin-database-url-file",
+            "/path-that-must-not-be-read",
+            "--tenant-id",
+            "tenant\nnext",
+            "--job-id",
+            "job-1",
+        ]
+        .as_slice(),
+        [
+            "cp-server",
+            "job",
+            "show",
+            "--admin-database-url-file",
+            "/path-that-must-not-be-read",
+            "--tenant-id",
+            "tenant-a",
+            "--job-id",
+            "job\nnext",
+        ]
+        .as_slice(),
+    ] {
+        let error = Cli::try_parse_from(arguments)
+            .unwrap()
+            .into_admin_config()
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        assert!(error.err().unwrap().contains("identifier was invalid"));
+    }
+}
+
 /// Administrative tenant text is validated while converting the CLI, before
 /// the command can read a database URL, open a connection, or report success.
 #[test]

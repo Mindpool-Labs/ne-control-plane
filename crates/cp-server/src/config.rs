@@ -240,8 +240,10 @@ impl Cli {
             | Command::Runner(_)
             | Command::Certificate(_)
             | Command::Binding(_)
-            | Command::Grant(_) => {
+            | Command::Grant(_)
+            | Command::Job(_) => {
                 validate_administrative_tenant_ids(&command)?;
+                validate_administrative_job_ids(&command)?;
                 Ok(AdminConfig {
                     database_url_file: required_file(
                         admin_database_url_file,
@@ -276,6 +278,12 @@ fn validate_administrative_tenant_ids(command: &Command) -> Result<()> {
         })
         | Command::Grant(GrantArgs {
             action: GrantAction::Create(GrantCreateArgs { tenant_id, .. }),
+        })
+        | Command::Job(JobArgs {
+            action:
+                JobAction::Submit { tenant_id, .. }
+                | JobAction::Show { tenant_id, .. }
+                | JobAction::Cancel { tenant_id, .. },
         }) => Some(tenant_id),
         Command::Runner(RunnerArgs {
             action:
@@ -298,6 +306,29 @@ fn validate_administrative_tenant_ids(command: &Command) -> Result<()> {
     Ok(())
 }
 
+fn validate_administrative_job_ids(command: &Command) -> Result<()> {
+    let job_id = match command {
+        Command::Job(JobArgs {
+            action: JobAction::Show { job_id, .. } | JobAction::Cancel { job_id, .. },
+        }) => Some(job_id),
+        Command::Job(JobArgs {
+            action: JobAction::Submit { .. },
+        })
+        | Command::Tenant(_)
+        | Command::Runner(_)
+        | Command::Certificate(_)
+        | Command::Binding(_)
+        | Command::Grant(_)
+        | Command::Migrate(_)
+        | Command::Serve(_) => None,
+    };
+    if job_id.is_some_and(|job_id| cp_runner_svc::job::JobId::try_from(job_id.to_owned()).is_err())
+    {
+        bail!("job identifier was invalid");
+    }
+    Ok(())
+}
+
 /// Control-plane process actions.
 #[derive(Subcommand)]
 pub enum Command {
@@ -315,6 +346,8 @@ pub enum Command {
     Binding(BindingArgs),
     /// Issue or revoke a restore grant without opening a listener.
     Grant(GrantArgs),
+    /// Submit, show, or cancel tenant work without opening a listener.
+    Job(JobArgs),
 }
 
 impl fmt::Debug for Command {
@@ -327,8 +360,52 @@ impl fmt::Debug for Command {
             Self::Certificate(_) => formatter.write_str("Certificate(<redacted>)"),
             Self::Binding(_) => formatter.write_str("Binding(<redacted>)"),
             Self::Grant(_) => formatter.write_str("Grant(<redacted>)"),
+            Self::Job(_) => formatter.write_str("Job(<redacted>)"),
         }
     }
+}
+
+/// Tenant-scoped job management command arguments.
+#[derive(Args)]
+pub struct JobArgs {
+    /// Job management action.
+    #[command(subcommand)]
+    pub action: JobAction,
+}
+
+/// Local job management action.
+#[derive(Subcommand)]
+pub enum JobAction {
+    /// Submit one strict version-one intake document.
+    Submit {
+        /// Tenant that owns the job.
+        #[arg(long)]
+        tenant_id: String,
+        /// JSON file with the version-one intake document.
+        #[arg(long)]
+        input_file: PathBuf,
+    },
+    /// Show one job and its retained attempt history.
+    Show {
+        /// Tenant that owns the job.
+        #[arg(long)]
+        tenant_id: String,
+        /// Tenant-scoped job identifier.
+        #[arg(long)]
+        job_id: String,
+    },
+    /// Cancel one ready job.
+    Cancel {
+        /// Tenant that owns the job.
+        #[arg(long)]
+        tenant_id: String,
+        /// Tenant-scoped job identifier.
+        #[arg(long)]
+        job_id: String,
+        /// Bounded operational reason.
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 /// Tenant lifecycle command arguments.
