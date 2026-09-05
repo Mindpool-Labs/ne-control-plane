@@ -16,6 +16,41 @@ case "${FLEET_LOAD_PROFILE:-release}" in
     ;;
 esac
 
+if [ "${FLEET_LOAD_PROFILE:-release}" = "release" ]; then
+  hard_open_files=$(ulimit -Hn 2>/dev/null || true)
+  case "$hard_open_files" in
+    unlimited) ;;
+    ''|*[!0-9]*)
+      printf '%s\n' 'release fleet load requires a hard open-file limit of unlimited or at least 4096' >&2
+      exit 1
+      ;;
+    *)
+      if [ "$hard_open_files" -lt 4096 ]; then
+        printf '%s\n' 'release fleet load requires a hard open-file limit of unlimited or at least 4096' >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  if ! ulimit -Sn 4096 2>/dev/null; then
+    printf '%s\n' 'release fleet load requires a soft open-file limit of at least 4096 after raising it' >&2
+    exit 1
+  fi
+  soft_open_files=$(ulimit -Sn 2>/dev/null || true)
+  case "$soft_open_files" in
+    ''|*[!0-9]*|0)
+      printf '%s\n' 'release fleet load requires a soft open-file limit of at least 4096 after raising it' >&2
+      exit 1
+      ;;
+    *)
+      if [ "$soft_open_files" -lt 4096 ]; then
+        printf '%s\n' 'release fleet load requires a soft open-file limit of at least 4096 after raising it' >&2
+        exit 1
+      fi
+      ;;
+  esac
+fi
+
 # The integration foundation provisions the real PostgreSQL 17/OpenBao pair.
 # CP_TEST_FLEET_LOAD selects only the ignored shared load target; normal
 # integration neither invokes it nor receives the load-only compose override.

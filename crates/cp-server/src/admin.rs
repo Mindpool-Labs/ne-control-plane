@@ -2,11 +2,13 @@
 
 use std::{
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
+use chrono::{DateTime, SecondsFormat, Utc};
 use cp_api::{
     authorization::{
         AttestationBindingSelector, CertificateFingerprint, GrantId, RunnerId, SnapshotId,
@@ -18,13 +20,18 @@ use cp_attestation::{
     Evidence, Measurement, Nonce, ProviderType, SealingPolicy, verify_runner_evidence,
 };
 use cp_kms::BindingContext;
-use cp_postgres::{BindAttestationError, PostgresAuthorizationStore};
-use serde::Deserialize;
+use cp_postgres::{BindAttestationError, PostgresAuthorizationStore, PostgresJobStore};
+use cp_runner_svc::job::{
+    CancelJobOutcome, CancellationReason, JobAttemptView, JobEnvelopeV1, JobId, JobService,
+    JobServiceError, JobState, JobStoreError, JobView, OperatorContext, SubmitJobOutcome,
+    TenantId as JobTenantId, ValidatedJobEnvelopeV1,
+};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{
-        AdminConfig, BindingAction, CertificateAction, Command, GrantAction, RunnerAction,
-        TenantAction,
+        AdminConfig, BindingAction, CertificateAction, Command, GrantAction, JobAction, JobArgs,
+        RunnerAction, TenantAction,
     },
     tls::{leaf_certificate_fingerprint, validated_runner_certificate_fingerprint},
 };
@@ -40,170 +47,460 @@ const POLICY_HASH_MANIFEST: &str =
 /// Returns only stable error classes. It never include raw evidence, a nonce,
 /// PEM input, a secret URL, or a full certificate fingerprint.
 pub async fn run(config: AdminConfig) -> Result<()> {
+    let prepared_submit = match &config.command {
+        Command::Job(arguments) => match &arguments.action {
+            JobAction::Submit { input_file, .. } => Some(read_validated_job_input(input_file)?),
+            JobAction::Show { .. } | JobAction::Cancel { .. } => None,
+        },
+        _ => return run_non_job(config).await,
+    };
     let database_url = config.database_url()?;
-    let store = PostgresAuthorizationStore::connect(&database_url)
-        .await
-        .map_err(store_error)?;
-    let now = unix_now()?;
-    match config.command {
-        Command::Tenant(arguments) => match arguments.action {
-            TenantAction::Create { tenant_id } => reported(
-                store
-                    .create_tenant(&tenant(&tenant_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &tenant_id,
-                "active",
-            ),
-            TenantAction::Disable { tenant_id } => reported(
-                store
-                    .disable_tenant(&tenant(&tenant_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &tenant_id,
-                "disabled",
-            ),
-        },
-        Command::Runner(arguments) => match arguments.action {
-            RunnerAction::Enroll(arguments) => enroll(&store, arguments, now).await,
-            RunnerAction::Attestation(arguments) => match arguments.action {
-                crate::config::RunnerAttestationAction::Bind(arguments) => {
-                    bind_attestation(&store, arguments, now).await
-                }
-            },
-            RunnerAction::Drain {
-                tenant_id,
-                runner_id,
-            } => reported_runner(
-                store
-                    .drain_runner(&tenant(&tenant_id)?, &runner(&runner_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &tenant_id,
-                &runner_id,
-                "drain",
-            ),
-            RunnerAction::Suspend { runner_id } => reported(
-                store
-                    .suspend_runner(&runner(&runner_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &runner_id,
-                "suspended",
-            ),
-            RunnerAction::Activate { runner_id } => reported(
-                store
-                    .activate_runner(&runner(&runner_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &runner_id,
-                "active",
-            ),
-            RunnerAction::Revoke { runner_id } => reported(
-                store
-                    .revoke_runner(&runner(&runner_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &runner_id,
-                "revoked",
-            ),
-        },
-        Command::Certificate(arguments) => match arguments.action {
-            CertificateAction::Rotate {
-                tenant_id,
-                runner_id,
-                certificate_file,
-                runner_ca_file,
-            } => reported(
-                store
-                    .add_certificate(
-                        &tenant(&tenant_id)?,
-                        &runner(&runner_id)?,
-                        validated_runner_certificate_fingerprint(
-                            &certificate_file,
-                            &runner_ca_file,
-                        )?,
-                        now,
-                    )
-                    .await
-                    .map_err(store_error),
-                &runner_id,
-                "certificate_active",
-            ),
-            CertificateAction::Revoke { certificate_file } => {
-                let fingerprint = leaf_certificate_fingerprint(&certificate_file)?;
-                let identifier = certificate_success_identifier(&fingerprint);
-                reported(
+    let Command::Job(arguments) = config.command else {
+        unreachable!("job preparation only accepts a job command")
+    };
+    run_job(&database_url, arguments, prepared_submit).await
+}
+
+async fn run_non_job(config: AdminConfig) -> Result<()> {
+    let database_url = config.database_url()?;
+    let command = config.command;
+    let Command::Job(_) = command else {
+        let store = PostgresAuthorizationStore::connect(&database_url)
+            .await
+            .map_err(store_error)?;
+        let now = unix_now()?;
+        return match command {
+            Command::Tenant(arguments) => match arguments.action {
+                TenantAction::Create { tenant_id } => reported(
                     store
-                        .revoke_certificate(fingerprint, now)
+                        .create_tenant(&tenant(&tenant_id)?, now)
                         .await
                         .map_err(store_error),
-                    &identifier,
-                    "revoked",
-                )
-            }
-        },
-        Command::Binding(arguments) => match arguments.action {
-            BindingAction::Revoke {
-                tenant_id,
-                runner_id,
-                policy_file,
-                provider,
-                identity_sha256,
-            } => {
-                let policy = read_policy(&policy_file)?;
-                let digest = policy_digest(&policy)?;
-                reported(
+                    &tenant_id,
+                    "active",
+                ),
+                TenantAction::Disable { tenant_id } => reported(
                     store
-                        .revoke_attestation_binding(
+                        .disable_tenant(&tenant(&tenant_id)?, now)
+                        .await
+                        .map_err(store_error),
+                    &tenant_id,
+                    "disabled",
+                ),
+            },
+            Command::Runner(arguments) => match arguments.action {
+                RunnerAction::Enroll(arguments) => enroll(&store, arguments, now).await,
+                RunnerAction::Attestation(arguments) => match arguments.action {
+                    crate::config::RunnerAttestationAction::Bind(arguments) => {
+                        bind_attestation(&store, arguments, now).await
+                    }
+                },
+                RunnerAction::Drain {
+                    tenant_id,
+                    runner_id,
+                } => reported_runner(
+                    store
+                        .drain_runner(&tenant(&tenant_id)?, &runner(&runner_id)?, now)
+                        .await
+                        .map_err(store_error),
+                    &tenant_id,
+                    &runner_id,
+                    "drain",
+                ),
+                RunnerAction::Suspend { runner_id } => reported(
+                    store
+                        .suspend_runner(&runner(&runner_id)?, now)
+                        .await
+                        .map_err(store_error),
+                    &runner_id,
+                    "suspended",
+                ),
+                RunnerAction::Activate { runner_id } => reported(
+                    store
+                        .activate_runner(&runner(&runner_id)?, now)
+                        .await
+                        .map_err(store_error),
+                    &runner_id,
+                    "active",
+                ),
+                RunnerAction::Revoke { runner_id } => reported(
+                    store
+                        .revoke_runner(&runner(&runner_id)?, now)
+                        .await
+                        .map_err(store_error),
+                    &runner_id,
+                    "revoked",
+                ),
+            },
+            Command::Certificate(arguments) => match arguments.action {
+                CertificateAction::Rotate {
+                    tenant_id,
+                    runner_id,
+                    certificate_file,
+                    runner_ca_file,
+                } => reported(
+                    store
+                        .add_certificate(
                             &tenant(&tenant_id)?,
                             &runner(&runner_id)?,
-                            &digest,
-                            &AttestationBindingSelector::new(
-                                parse_provider(&provider)?,
-                                parse_digest(&identity_sha256)?,
-                            )
-                            .map_err(store_error)?,
+                            validated_runner_certificate_fingerprint(
+                                &certificate_file,
+                                &runner_ca_file,
+                            )?,
                             now,
                         )
                         .await
                         .map_err(store_error),
                     &runner_id,
-                    "binding_revoked",
-                )
-            }
-        },
-        Command::Grant(arguments) => match arguments.action {
-            GrantAction::Create(arguments) => {
-                let grant_id = arguments.grant_id.clone();
-                reported(
+                    "certificate_active",
+                ),
+                CertificateAction::Revoke { certificate_file } => {
+                    let fingerprint = leaf_certificate_fingerprint(&certificate_file)?;
+                    let identifier = certificate_success_identifier(&fingerprint);
+                    reported(
+                        store
+                            .revoke_certificate(fingerprint, now)
+                            .await
+                            .map_err(store_error),
+                        &identifier,
+                        "revoked",
+                    )
+                }
+            },
+            Command::Binding(arguments) => match arguments.action {
+                BindingAction::Revoke {
+                    tenant_id,
+                    runner_id,
+                    policy_file,
+                    provider,
+                    identity_sha256,
+                } => {
+                    let policy = read_policy(&policy_file)?;
+                    let digest = policy_digest(&policy)?;
+                    reported(
+                        store
+                            .revoke_attestation_binding(
+                                &tenant(&tenant_id)?,
+                                &runner(&runner_id)?,
+                                &digest,
+                                &AttestationBindingSelector::new(
+                                    parse_provider(&provider)?,
+                                    parse_digest(&identity_sha256)?,
+                                )
+                                .map_err(store_error)?,
+                                now,
+                            )
+                            .await
+                            .map_err(store_error),
+                        &runner_id,
+                        "binding_revoked",
+                    )
+                }
+            },
+            Command::Grant(arguments) => match arguments.action {
+                GrantAction::Create(arguments) => {
+                    let grant_id = arguments.grant_id.clone();
+                    reported(
+                        store
+                            .issue_grant(
+                                &grant(&arguments.grant_id)?,
+                                &tenant(&arguments.tenant_id)?,
+                                &runner(&arguments.runner_id)?,
+                                &snapshot(&arguments.snapshot_id)?,
+                                &workspace(&arguments.destination_workspace_id)?,
+                                arguments.not_before,
+                                arguments.expires_at,
+                                now,
+                            )
+                            .await
+                            .map_err(store_error),
+                        &grant_id,
+                        "active",
+                    )
+                }
+                GrantAction::Revoke { grant_id } => reported(
                     store
-                        .issue_grant(
-                            &grant(&arguments.grant_id)?,
-                            &tenant(&arguments.tenant_id)?,
-                            &runner(&arguments.runner_id)?,
-                            &snapshot(&arguments.snapshot_id)?,
-                            &workspace(&arguments.destination_workspace_id)?,
-                            arguments.not_before,
-                            arguments.expires_at,
-                            now,
-                        )
+                        .revoke_grant(&grant(&grant_id)?, now)
                         .await
                         .map_err(store_error),
                     &grant_id,
-                    "active",
-                )
+                    "revoked",
+                ),
+            },
+            Command::Job(_) | Command::Migrate(_) | Command::Serve(_) => {
+                bail!("administrative command was invalid")
             }
-            GrantAction::Revoke { grant_id } => reported(
-                store
-                    .revoke_grant(&grant(&grant_id)?, now)
-                    .await
-                    .map_err(store_error),
-                &grant_id,
-                "revoked",
-            ),
-        },
-        Command::Migrate(_) | Command::Serve(_) => bail!("administrative command was invalid"),
+        };
+    };
+    bail!("administrative command was invalid")
+}
+
+fn read_validated_job_input(input_file: &Path) -> Result<JobEnvelopeV1> {
+    let input = std::fs::read(input_file).map_err(|_| anyhow!("job input file was unavailable"))?;
+    let input = std::str::from_utf8(&input).map_err(|_| anyhow!("job input was invalid"))?;
+    let envelope = ne_protocol::fleet::from_json_no_duplicate_keys::<JobEnvelopeV1>(input)
+        .map_err(|_| anyhow!("job input was invalid"))?;
+    ValidatedJobEnvelopeV1::try_from(envelope.clone())
+        .map_err(|_| anyhow!("job input was invalid"))?;
+    Ok(envelope)
+}
+
+async fn run_job(
+    database_url: &str,
+    arguments: JobArgs,
+    prepared_submit: Option<JobEnvelopeV1>,
+) -> Result<()> {
+    let store = Arc::new(
+        PostgresJobStore::connect(database_url)
+            .await
+            .map_err(job_store_error)?,
+    );
+    let service = JobService::new(store);
+    match arguments.action {
+        JobAction::Submit {
+            tenant_id,
+            input_file: _,
+        } => {
+            let envelope = prepared_submit.ok_or_else(|| anyhow!("job input was invalid"))?;
+            let context = job_context(&tenant_id)?;
+            let outcome = service
+                .submit(&context, envelope)
+                .await
+                .map_err(job_service_error)?;
+            let (intake, view) = match outcome {
+                SubmitJobOutcome::Created(view) => ("created", view),
+                SubmitJobOutcome::Replayed(view) => ("replayed", view),
+            };
+            print_job_submit(&view, intake);
+            Ok(())
+        }
+        JobAction::Show { tenant_id, job_id } => {
+            let context = job_context(&tenant_id)?;
+            let job_id = job_identifier(job_id)?;
+            let view = service
+                .get(&context, &job_id)
+                .await
+                .map_err(job_service_error)?;
+            print_job_view(view)
+        }
+        JobAction::Cancel {
+            tenant_id,
+            job_id,
+            reason,
+        } => {
+            let context = job_context(&tenant_id)?;
+            let job_id = job_identifier(job_id)?;
+            let reason = CancellationReason::try_from(reason)
+                .map_err(|_| anyhow!("job input was invalid"))?;
+            let outcome = service
+                .cancel(&context, &job_id, reason)
+                .await
+                .map_err(job_service_error)?;
+            let (cancellation, view) = match outcome {
+                CancelJobOutcome::Cancelled(view) => ("cancelled", view),
+                CancelJobOutcome::AlreadyCancelled(view) => ("already_cancelled", view),
+            };
+            print_job_cancel(&view, cancellation);
+            Ok(())
+        }
+    }
+}
+
+fn job_context(tenant_id: &str) -> Result<OperatorContext> {
+    let tenant_id = JobTenantId::try_from(tenant_id.to_owned())
+        .map_err(|_| anyhow!("job input was invalid"))?;
+    Ok(OperatorContext::database_session(tenant_id))
+}
+
+fn job_identifier(job_id: String) -> Result<JobId> {
+    JobId::try_from(job_id).map_err(|_| anyhow!("job input was invalid"))
+}
+
+#[allow(clippy::print_stdout)] // The local job CLI must report its stable outcome.
+fn print_job_submit(view: &JobView, intake: &str) {
+    println!(
+        "tenant={} job={} state={} intake={intake}",
+        view.tenant_id.as_str(),
+        view.job_id.as_str(),
+        job_state_wire(view.state),
+    );
+}
+
+#[allow(clippy::print_stdout)] // The local job CLI must report its stable outcome.
+fn print_job_cancel(view: &JobView, cancellation: &str) {
+    println!(
+        "tenant={} job={} state=cancelled cancellation={cancellation}",
+        view.tenant_id.as_str(),
+        view.job_id.as_str(),
+    );
+}
+
+#[allow(clippy::print_stdout)] // The local job CLI must report deterministic JSON.
+fn print_job_view(view: JobView) -> Result<()> {
+    let output = JobQueryOutput::try_from(view)?;
+    let json =
+        serde_json::to_string_pretty(&output).map_err(|_| anyhow!("job operation failed"))?;
+    println!("{json}");
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct JobQueryOutput {
+    schema_version: u16,
+    tenant_id: String,
+    job: JobOutput,
+    attempts: Vec<JobAttemptOutput>,
+}
+
+#[derive(Serialize)]
+struct JobOutput {
+    job_id: String,
+    intake_version: u16,
+    contract: ne_protocol::fleet::JobContract,
+    payload_sha256: Option<String>,
+    required_profile: Option<ne_protocol::profile::ExecutionProfile>,
+    required_operation: Option<ne_protocol::profile::WorkspaceOperation>,
+    required_slots: u32,
+    priority: i32,
+    requested_not_before: Option<String>,
+    ready_at: String,
+    max_attempts: u8,
+    state: JobState,
+    state_reason: cp_runner_svc::job::JobStateReason,
+    submitted_at: Option<String>,
+    submitted_by: Option<String>,
+    state_changed_at: String,
+    closed_at: Option<String>,
+    cancelled_by: Option<String>,
+    cancellation_reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JobAttemptOutput {
+    attempt_generation: u32,
+    runner_id: String,
+    session_id: String,
+    lease_id: String,
+    state: cp_runner_svc::job::JobAttemptState,
+    leased_at: String,
+    lease_expires_at: String,
+    closed_at: Option<String>,
+    terminal_result_code: Option<String>,
+    cpu_milliseconds: Option<u64>,
+    output_bytes: Option<u64>,
+}
+
+impl TryFrom<JobView> for JobQueryOutput {
+    type Error = anyhow::Error;
+
+    fn try_from(view: JobView) -> Result<Self> {
+        let job = JobOutput {
+            job_id: view.job_id.as_str().to_owned(),
+            intake_version: view.intake_version,
+            contract: view.contract,
+            payload_sha256: view.payload_sha256.map(digest_hex),
+            required_profile: view.required_profile,
+            required_operation: view.required_operation,
+            required_slots: view.required_slots,
+            priority: view.priority,
+            requested_not_before: optional_timestamp(view.requested_not_before_unix_us)?,
+            ready_at: timestamp(view.ready_at_unix_us)?,
+            max_attempts: view.max_attempts,
+            state: view.state,
+            state_reason: view.state_reason,
+            submitted_at: optional_timestamp(view.submitted_at_unix_us)?,
+            submitted_by: view.submitted_by,
+            state_changed_at: timestamp(view.state_changed_at_unix_us)?,
+            closed_at: optional_timestamp(view.closed_at_unix_us)?,
+            cancelled_by: view.cancelled_by,
+            cancellation_reason: view.cancellation_reason,
+        };
+        let attempts = view
+            .attempts
+            .into_iter()
+            .map(JobAttemptOutput::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            schema_version: view.schema_version,
+            tenant_id: view.tenant_id.as_str().to_owned(),
+            job,
+            attempts,
+        })
+    }
+}
+
+impl TryFrom<JobAttemptView> for JobAttemptOutput {
+    type Error = anyhow::Error;
+
+    fn try_from(view: JobAttemptView) -> Result<Self> {
+        Ok(Self {
+            attempt_generation: view.attempt_generation,
+            runner_id: view.runner_id,
+            session_id: view.session_id,
+            lease_id: view.lease_id,
+            state: view.state,
+            leased_at: timestamp(view.leased_at_unix_us)?,
+            lease_expires_at: timestamp(view.lease_expires_at_unix_us)?,
+            closed_at: optional_timestamp(view.closed_at_unix_us)?,
+            terminal_result_code: view.terminal_result_code,
+            cpu_milliseconds: view.cpu_milliseconds,
+            output_bytes: view.output_bytes,
+        })
+    }
+}
+
+fn timestamp(unix_us: i64) -> Result<String> {
+    DateTime::<Utc>::from_timestamp_micros(unix_us)
+        .map(|value| value.to_rfc3339_opts(SecondsFormat::Micros, true))
+        .ok_or_else(|| anyhow!("job operation failed"))
+}
+
+fn optional_timestamp(unix_us: Option<i64>) -> Result<Option<String>> {
+    unix_us.map(timestamp).transpose()
+}
+
+fn digest_hex(digest: [u8; 32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+const fn job_state_wire(state: JobState) -> &'static str {
+    match state {
+        JobState::Ready => "ready",
+        JobState::Leased => "leased",
+        JobState::Succeeded => "succeeded",
+        JobState::FailedTerminal => "failed_terminal",
+        JobState::DeadLetter => "dead_letter",
+        JobState::Cancelled => "cancelled",
+    }
+}
+
+fn job_store_error(error: JobStoreError) -> anyhow::Error {
+    match error {
+        JobStoreError::AuthorizationDenied => anyhow!("job operation was not authorized"),
+        JobStoreError::Unavailable => anyhow!("job store was unavailable"),
+        JobStoreError::Internal => anyhow!("job operation failed"),
+    }
+}
+
+fn job_service_error(error: JobServiceError) -> anyhow::Error {
+    match error {
+        JobServiceError::InvalidInput(_) => anyhow!("job input was invalid"),
+        JobServiceError::JobRetired => anyhow!("job identifier is retired"),
+        JobServiceError::Conflict => anyhow!("job identifier conflicts with existing intake"),
+        JobServiceError::NotFound => anyhow!("job was not found"),
+        JobServiceError::NotCancellable { state } => anyhow!(
+            "job is not cancellable from state {}",
+            job_state_wire(state)
+        ),
+        JobServiceError::AuthorizationDenied => anyhow!("job operation was not authorized"),
+        JobServiceError::Unavailable => anyhow!("job store was unavailable"),
+        JobServiceError::Internal => anyhow!("job operation failed"),
     }
 }
 
@@ -1199,6 +1496,49 @@ mod tests {
                 expected,
                 &case.forbidden,
             );
+        }
+    }
+
+    #[test]
+    fn job_failures_have_stable_operator_messages() {
+        use cp_runner_svc::job::{JobInputError, JobServiceError, JobState, JobStoreError};
+
+        for (error, expected) in [
+            (
+                JobServiceError::InvalidInput(JobInputError::InvalidJobId),
+                "job input was invalid",
+            ),
+            (JobServiceError::JobRetired, "job identifier is retired"),
+            (
+                JobServiceError::Conflict,
+                "job identifier conflicts with existing intake",
+            ),
+            (JobServiceError::NotFound, "job was not found"),
+            (
+                JobServiceError::NotCancellable {
+                    state: JobState::Leased,
+                },
+                "job is not cancellable from state leased",
+            ),
+            (
+                JobServiceError::AuthorizationDenied,
+                "job operation was not authorized",
+            ),
+            (JobServiceError::Unavailable, "job store was unavailable"),
+            (JobServiceError::Internal, "job operation failed"),
+        ] {
+            assert_eq!(super::job_service_error(error).to_string(), expected);
+        }
+
+        for (error, expected) in [
+            (
+                JobStoreError::AuthorizationDenied,
+                "job operation was not authorized",
+            ),
+            (JobStoreError::Unavailable, "job store was unavailable"),
+            (JobStoreError::Internal, "job operation failed"),
+        ] {
+            assert_eq!(super::job_store_error(error).to_string(), expected);
         }
     }
 }

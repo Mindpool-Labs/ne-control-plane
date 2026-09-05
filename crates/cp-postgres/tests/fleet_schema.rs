@@ -13,6 +13,32 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_spent_attestation_
 const MIGRATION_0002: &str = include_str!("../migrations/0002_runner_authorization.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_runtime_role_and_runner_updates.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_fleet_registry_lease_control.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_job_intake_lifecycle.sql");
+
+#[test]
+fn job_intake_migration_declares_the_required_schema_inventory() {
+    for required in [
+        "job_intake_keys",
+        "intake_version",
+        "intake_fingerprint",
+        "required_profile",
+        "required_operation",
+        "requested_not_before",
+        "submitted_at",
+        "submitted_by",
+        "state_changed_at",
+        "state_reason",
+        "cancelled_by",
+        "cancellation_reason",
+        "cp_job_management",
+        "cp_job_submit_v1",
+        "cp_job_get_v1",
+        "cp_job_attempts_v1",
+        "cp_job_cancel_v1",
+    ] {
+        assert!(MIGRATION_0005.contains(required), "missing {required}");
+    }
+}
 
 fn test_database_url() -> String {
     env::var("TEST_DATABASE_URL")
@@ -75,6 +101,17 @@ async fn migrated_pool() -> (PgPool, String) {
     (pool, schema)
 }
 
+async fn migrated_job_pool() -> (PgPool, String) {
+    let (pool, schema) = migrated_pool().await;
+    raw(
+        &pool,
+        format!("RESET ROLE; SET search_path TO \"{schema}\"; {MIGRATION_0005}"),
+    )
+    .await
+    .expect("apply job intake migration");
+    (pool, schema)
+}
+
 async fn drop_schema(pool: &PgPool, schema: &str) {
     raw(
         pool,
@@ -82,6 +119,95 @@ async fn drop_schema(pool: &PgPool, schema: &str) {
     )
     .await
     .expect("drop isolated fleet schema");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_intake_migration_lock_serializes_with_fleet_assignment() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            r#"SET search_path TO "{schema}"; SET ROLE cp_control_plane_owner;
+               INSERT INTO jobs
+               (tenant_id, job_id, contract_id, contract_version, payload_sha256,
+                required_slots, priority, ready_at, max_attempts, state, closed_at)
+               VALUES ('tenant-a', 'job-migration-lock', 'ne.test.job', 'v1',
+                       decode(repeat('33', 32), 'hex'), 1, 0, clock_timestamp(), 3,
+                       'ready', NULL);
+               RESET ROLE"#
+        ),
+    )
+    .await
+    .expect("create ready migration-lock job");
+
+    let mut poll_transaction = pool.begin().await.expect("begin fleet poll transaction");
+    raw_connection(
+        &mut poll_transaction,
+        format!("SET LOCAL search_path TO \"{schema}\"; SET LOCAL ROLE cp_server_runtime"),
+    )
+    .await
+    .expect("set poll transaction role");
+    let poll_sql = basic_poll_sql(
+        "11",
+        "44",
+        "00000000-0000-4000-8000-000000000011",
+        "00000000-0000-4000-8000-000000000012",
+        1,
+        None,
+    )
+    .replace(
+        "'supported_contracts','[]'::jsonb",
+        "'supported_contracts',jsonb_build_array(jsonb_build_object('id','ne.test.job','version','v1'))",
+    );
+    let response: String = sqlx::query_scalar(sqlx::AssertSqlSafe(poll_sql))
+        .fetch_one(&mut *poll_transaction)
+        .await
+        .expect("assign ready job inside held poll transaction");
+    assert!(response.contains("job-migration-lock"));
+
+    let migration_pool = pool.clone();
+    let migration_schema = schema.clone();
+    let mut migration = tokio::spawn(async move {
+        raw(
+            &migration_pool,
+            format!("RESET ROLE; SET search_path TO \"{migration_schema}\"; {MIGRATION_0005}"),
+        )
+        .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut migration)
+            .await
+            .is_err(),
+        "migration must wait for the fleet transaction before it checks job state"
+    );
+
+    poll_transaction
+        .commit()
+        .await
+        .expect("commit fleet assignment");
+    let error = migration
+        .await
+        .expect("join migration task")
+        .expect_err("committed leased job must reject migration");
+    assert!(
+        error
+            .to_string()
+            .contains("open legacy jobs block job-intake migration")
+    );
+    let converted_columns: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = 'jobs'
+           AND column_name = 'intake_version'",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect migration rollback");
+    assert_eq!(converted_columns, 0);
+
+    drop_schema(&pool, &schema).await;
 }
 
 async fn create_authorized_runner(pool: &PgPool, schema: &str) {
@@ -222,6 +348,1029 @@ fn basic_poll_sql(
              ),5000,15000,600 \
          )::text"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn job_dispatch_poll_sql(
+    digest_byte: &str,
+    request_id: &str,
+    sequence: i64,
+    revision: i64,
+    session_id: Option<&str>,
+    ceiling: i32,
+    registered: i32,
+    warm: i32,
+    profiles: &str,
+    operations: &str,
+    contracts: &str,
+) -> String {
+    job_dispatch_poll_for_process_sql(
+        "00000000-0000-4000-8000-000000000701",
+        digest_byte,
+        request_id,
+        sequence,
+        revision,
+        session_id.map(|session_id| (session_id, 1)),
+        ceiling,
+        registered,
+        warm,
+        profiles,
+        operations,
+        contracts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn job_dispatch_poll_for_process_sql(
+    process_id: &str,
+    digest_byte: &str,
+    request_id: &str,
+    sequence: i64,
+    revision: i64,
+    session: Option<(&str, i64)>,
+    ceiling: i32,
+    registered: i32,
+    warm: i32,
+    profiles: &str,
+    operations: &str,
+    contracts: &str,
+) -> String {
+    let session = session.map_or_else(
+        || "'null'::jsonb".to_owned(),
+        |(session_id, generation)| {
+            format!("jsonb_build_object('session_id','{session_id}','generation',{generation})")
+        },
+    );
+    format!(
+        "SELECT cp_fleet_poll( \
+             decode(repeat('11',32),'hex'),decode(repeat('{digest_byte}',32),'hex'), \
+             jsonb_build_object( \
+                 'process_instance_id','{process_id}', \
+                 'session',{session},'request_id','{request_id}','sequence',{sequence}, \
+                 'capacity',jsonb_build_object( \
+                     'revision',{revision},'configured_workspace_ceiling',{ceiling}, \
+                     'registered_workspaces',{registered},'resident_workspaces',{registered}, \
+                     'runnable_workspaces',{registered},'allocated_cpu_millicores',0, \
+                     'allocated_memory_bytes',0,'warm_pool_reserved_slots',{warm}, \
+                     'profiles','{profiles}'::jsonb,'operations','{operations}'::jsonb), \
+                 'supported_contracts','{contracts}'::jsonb, \
+                 'renewals','[]'::jsonb,'releases','[]'::jsonb,'terminal_reports','[]'::jsonb \
+             ),5000,15000,600 \
+         )::text"
+    )
+}
+
+async fn submit_dispatch_job(
+    pool: &PgPool,
+    job_id: &str,
+    contract_id: &str,
+    profile: &str,
+    operation: &str,
+    requested_not_before_unix_us: Option<i64>,
+) {
+    submit_dispatch_job_with_max_attempts(
+        pool,
+        job_id,
+        contract_id,
+        profile,
+        operation,
+        requested_not_before_unix_us,
+        3,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_dispatch_job_with_max_attempts(
+    pool: &PgPool,
+    job_id: &str,
+    contract_id: &str,
+    profile: &str,
+    operation: &str,
+    requested_not_before_unix_us: Option<i64>,
+    max_attempts: i32,
+) {
+    let mut transaction = pool.begin().await.expect("begin job submission");
+    sqlx::query("SET LOCAL ROLE cp_job_management")
+        .execute(&mut *transaction)
+        .await
+        .expect("assume job management role");
+    let result: String = sqlx::query_scalar(
+        "SELECT cp_job_submit_v1( \
+             'tenant-a',$1,$2,'1',decode(repeat('33',32),'hex'),$3,$4,0,$5,$6, \
+             decode(repeat('44',32),'hex') \
+         )->>'status'",
+    )
+    .bind(job_id)
+    .bind(contract_id)
+    .bind(profile)
+    .bind(operation)
+    .bind(requested_not_before_unix_us)
+    .bind(max_attempts)
+    .fetch_one(&mut *transaction)
+    .await
+    .expect("submit dispatch fixture");
+    assert_eq!(result, "created");
+    transaction.commit().await.expect("commit job submission");
+}
+
+fn response_session_id(response: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(response).expect("poll response is JSON")["session"]
+        ["session_id"]
+        .as_str()
+        .expect("poll response contains session ID")
+        .to_owned()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_enforces_capacity_revision_monotonicity() {
+    let (pool, schema) = migrated_job_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    let contracts = r#"[{"id":"agent-run","version":"1"}]"#;
+    let first = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "71",
+            "00000000-0000-4000-8000-000000000711",
+            1,
+            5,
+            None,
+            1,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            contracts,
+        ),
+    )
+    .await
+    .expect("accept first capacity report");
+    assert!(first.contains("accepted"));
+    let session_id = response_session_id(&first);
+
+    let same = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "72",
+            "00000000-0000-4000-8000-000000000712",
+            2,
+            5,
+            Some(&session_id),
+            1,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            contracts,
+        ),
+    )
+    .await
+    .expect("accept identical capacity revision");
+    assert!(same.contains("accepted"));
+
+    for (digest, request_id, revision, ceiling) in [
+        ("73", "00000000-0000-4000-8000-000000000713", 4, 1),
+        ("74", "00000000-0000-4000-8000-000000000714", 5, 2),
+    ] {
+        let rejected = runtime_poll(
+            &pool,
+            &schema,
+            job_dispatch_poll_sql(
+                digest,
+                request_id,
+                3,
+                revision,
+                Some(&session_id),
+                ceiling,
+                0,
+                0,
+                r#"["standard"]"#,
+                r#"["create"]"#,
+                contracts,
+            ),
+        )
+        .await
+        .expect("return typed capacity conflict");
+        assert!(rejected.contains("request_conflict"));
+    }
+
+    let higher = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "75",
+            "00000000-0000-4000-8000-000000000715",
+            3,
+            6,
+            Some(&session_id),
+            2,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            contracts,
+        ),
+    )
+    .await
+    .expect("accept higher capacity revision");
+    assert!(higher.contains("accepted"));
+    let stored: (i64, i32) = sqlx::query_as(
+        "SELECT revision, configured_workspace_ceiling FROM runner_capacity_current \
+         WHERE tenant_id='tenant-a' AND runner_id='runner-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read capacity snapshot");
+    assert_eq!(stored, (6, 2));
+
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_requires_exact_capability_and_conservative_free_slots() {
+    let (pool, schema) = migrated_job_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    let first = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "81",
+            "00000000-0000-4000-8000-000000000811",
+            1,
+            1,
+            None,
+            4,
+            1,
+            1,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            "[]",
+        ),
+    )
+    .await
+    .expect("open dispatch session");
+    let session_id = response_session_id(&first);
+
+    for job_id in ["job-exact-1", "job-exact-2", "job-exact-3"] {
+        submit_dispatch_job(&pool, job_id, "agent-run", "standard", "create", None).await;
+    }
+    submit_dispatch_job(
+        &pool,
+        "job-contract-mismatch",
+        "other-run",
+        "standard",
+        "create",
+        None,
+    )
+    .await;
+    submit_dispatch_job(
+        &pool,
+        "job-future",
+        "agent-run",
+        "standard",
+        "create",
+        Some(4_102_444_800_000_000),
+    )
+    .await;
+
+    for (sequence, profiles, operations, contracts) in [
+        (
+            2,
+            "[]",
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+        (
+            3,
+            r#"["standard"]"#,
+            "[]",
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+        (
+            4,
+            r#"["confidential-azure"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+        (
+            5,
+            r#"["standard"]"#,
+            r#"["execute"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+        (
+            6,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"wrong","version":"1"}]"#,
+        ),
+        (
+            7,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"2"}]"#,
+        ),
+    ] {
+        let response = runtime_poll(
+            &pool,
+            &schema,
+            job_dispatch_poll_sql(
+                "82",
+                &format!("00000000-0000-4000-8000-{sequence:012}"),
+                sequence,
+                sequence,
+                Some(&session_id),
+                4,
+                1,
+                1,
+                profiles,
+                operations,
+                contracts,
+            ),
+        )
+        .await
+        .expect("accept capability-mismatch poll");
+        let response: serde_json::Value =
+            serde_json::from_str(&response).expect("parse mismatch response");
+        assert_eq!(response["leases"], serde_json::json!([]));
+    }
+
+    submit_dispatch_job(
+        &pool,
+        "job-profile-mismatch",
+        "agent-run",
+        "confidential-azure",
+        "create",
+        None,
+    )
+    .await;
+    submit_dispatch_job(
+        &pool,
+        "job-operation-mismatch",
+        "agent-run",
+        "standard",
+        "execute",
+        None,
+    )
+    .await;
+
+    let zero_free = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "88",
+            "00000000-0000-4000-8000-000000000818",
+            8,
+            8,
+            Some(&session_id),
+            2,
+            1,
+            1,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("accept zero-free-slot poll");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&zero_free).expect("parse zero-free response")["leases"],
+        serde_json::json!([])
+    );
+
+    let assigned = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "89",
+            "00000000-0000-4000-8000-000000000819",
+            9,
+            9,
+            Some(&session_id),
+            4,
+            1,
+            1,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("assign only conservative free slots");
+    let assigned: serde_json::Value = serde_json::from_str(&assigned).expect("parse leases");
+    assert_eq!(assigned["leases"].as_array().expect("lease array").len(), 2);
+
+    let no_over_assignment = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "8a",
+            "00000000-0000-4000-8000-000000000820",
+            10,
+            10,
+            Some(&session_id),
+            4,
+            1,
+            1,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("accept saturated repeat poll");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&no_over_assignment)
+            .expect("parse saturated response")["leases"],
+        serde_json::json!([])
+    );
+
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_excludes_legacy_version_zero_jobs() {
+    let (pool, schema) = migrated_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        "SET ROLE cp_control_plane_owner; \
+         INSERT INTO jobs VALUES \
+             ('tenant-a','legacy-terminal','agent-run','1',decode(repeat('33',32),'hex'),1,0,clock_timestamp(),1,'dead_letter',clock_timestamp()); \
+         RESET ROLE"
+            .to_owned(),
+    )
+    .await
+    .expect("create terminal legacy job");
+    raw(
+        &pool,
+        format!("RESET ROLE; SET search_path TO \"{schema}\"; {MIGRATION_0005}"),
+    )
+    .await
+    .expect("apply job intake migration with terminal legacy job");
+
+    let response = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "91",
+            "00000000-0000-4000-8000-000000000901",
+            1,
+            1,
+            None,
+            1,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("poll after terminal legacy migration");
+    let response: serde_json::Value = serde_json::from_str(&response).expect("parse response");
+    assert_eq!(response["leases"], serde_json::json!([]));
+    assert_eq!(
+        sqlx::query_as::<_, (i16, String, String)>(
+            "SELECT intake_version, state, state_reason FROM jobs WHERE job_id = 'legacy-terminal'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read migrated legacy job"),
+        (0, "dead_letter".to_owned(), "legacy_migration".to_owned())
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_limits_each_poll_to_sixteen_assignments() {
+    let (pool, schema) = migrated_job_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    for index in 1..=17 {
+        submit_dispatch_job(
+            &pool,
+            &format!("bounded-{index:02}"),
+            "agent-run",
+            "standard",
+            "create",
+            None,
+        )
+        .await;
+    }
+    let response = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_sql(
+            "92",
+            "00000000-0000-4000-8000-000000000902",
+            1,
+            1,
+            None,
+            100,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("poll with more than sixteen free slots");
+    let response: serde_json::Value = serde_json::from_str(&response).expect("parse response");
+    assert_eq!(
+        response["leases"].as_array().expect("lease array").len(),
+        16
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM jobs WHERE state = 'ready'")
+            .fetch_one(&pool)
+            .await
+            .expect("count unassigned jobs"),
+        1
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contention() {
+    let (pool, schema) = migrated_job_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            "SET search_path TO \"{schema}\"; \
+             INSERT INTO runners (runner_id, tenant_id, state, created_at, updated_at, revoked_at) \
+             VALUES ('runner-other', 'tenant-a', 'active', 1, 1, NULL); \
+             INSERT INTO runner_certificates (certificate_sha256, runner_id, tenant_id, state, created_at, revoked_at) \
+             VALUES (decode(repeat('22', 32), 'hex'), 'runner-other', 'tenant-a', 'active', 1, NULL); \
+             SET ROLE cp_control_plane_owner; \
+             INSERT INTO runner_process_instances VALUES \
+             ('tenant-a', 'runner-a', '00000000-0000-4000-8000-000000005001', clock_timestamp(), 1, 1, NULL), \
+             ('tenant-a', 'runner-other', '00000000-0000-4000-8000-000000005002', clock_timestamp(), 1, 1, NULL); \
+             INSERT INTO runner_sessions VALUES \
+             ('tenant-a', 'runner-a', '00000000-0000-4000-8000-000000005001', '00000000-0000-4000-8000-000000005101', 1, 1, clock_timestamp(), NULL, NULL), \
+             ('tenant-a', 'runner-other', '00000000-0000-4000-8000-000000005002', '00000000-0000-4000-8000-000000005102', 1, 1, clock_timestamp(), NULL, NULL); \
+             INSERT INTO job_intake_keys (tenant_id, job_id, intake_version, intake_fingerprint_sha256, first_submitted_at, retired_at) \
+             SELECT 'tenant-a', 'bulk-' || lpad(value::text, 5, '0'), 1, decode(repeat('44', 32), 'hex'), clock_timestamp(), NULL \
+             FROM generate_series(1, 50000) value; \
+             INSERT INTO jobs (tenant_id, job_id, contract_id, contract_version, payload_sha256, required_slots, priority, ready_at, max_attempts, state, closed_at, intake_version, required_profile, required_operation, requested_not_before, intake_fingerprint_sha256, submitted_at, submitted_by, state_changed_at, state_reason, cancelled_by, cancellation_reason) \
+             SELECT 'tenant-a', 'bulk-' || lpad(value::text, 5, '0'), 'agent-run', '1', decode(repeat('33', 32), 'hex'), 1, 1, clock_timestamp() - interval '1 second', 3, 'ready', NULL, 1, 'standard', 'create', NULL, decode(repeat('44', 32), 'hex'), clock_timestamp(), 'fixture', clock_timestamp(), 'submitted', NULL, NULL \
+             FROM generate_series(1, 50000) value; \
+             INSERT INTO job_intake_keys VALUES ('tenant-a', 'future-priority', 1, decode(repeat('45', 32), 'hex'), clock_timestamp(), NULL); \
+             INSERT INTO jobs (tenant_id, job_id, contract_id, contract_version, payload_sha256, required_slots, priority, ready_at, max_attempts, state, closed_at, intake_version, required_profile, required_operation, requested_not_before, intake_fingerprint_sha256, submitted_at, submitted_by, state_changed_at, state_reason, cancelled_by, cancellation_reason) \
+             VALUES ('tenant-a', 'future-priority', 'agent-run', '1', decode(repeat('33', 32), 'hex'), 1, 1000, clock_timestamp() + interval '1 hour', 3, 'ready', NULL, 1, 'standard', 'create', clock_timestamp() + interval '1 hour', decode(repeat('45', 32), 'hex'), clock_timestamp(), 'fixture', clock_timestamp(), 'submitted', NULL, NULL); \
+             RESET ROLE"
+        ),
+    )
+    .await
+    .expect("create fifty-thousand-job bounded-lock fixture");
+
+    let mut attempt_lock = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect job-attempt table lock holder");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "BEGIN; SET LOCAL search_path TO \"{schema}\"; LOCK TABLE job_attempts IN SHARE MODE"
+    )))
+    .execute(&mut attempt_lock)
+    .await
+    .expect("hold a lock that permits reads but blocks assignment inserts");
+
+    let first_sql = job_dispatch_poll_for_process_sql(
+        "00000000-0000-4000-8000-000000005001",
+        "51",
+        "00000000-0000-4000-8000-000000005201",
+        2,
+        2,
+        Some(("00000000-0000-4000-8000-000000005101", 1)),
+        100,
+        0,
+        0,
+        r#"["standard"]"#,
+        r#"["create"]"#,
+        r#"[{"id":"agent-run","version":"1"}]"#,
+    );
+    let mut first_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect first production poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut first_connection)
+    .await
+    .expect("set first production runtime role");
+    let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut first_connection)
+        .await
+        .expect("read first poll backend id");
+    let first_poll = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
+            .fetch_one(&mut first_connection)
+            .await
+    });
+
+    let mut first_waiting = false;
+    for _ in 0..20 {
+        first_waiting = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
+        )
+        .bind(first_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect first assignment wait");
+        if first_waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        first_waiting,
+        "first poll must lock its ready prefix before assignment blocks"
+    );
+
+    let second_sql = job_dispatch_poll_for_process_sql(
+        "00000000-0000-4000-8000-000000005002",
+        "52",
+        "00000000-0000-4000-8000-000000005202",
+        2,
+        2,
+        Some(("00000000-0000-4000-8000-000000005102", 1)),
+        100,
+        0,
+        0,
+        r#"["standard"]"#,
+        r#"["create"]"#,
+        r#"[{"id":"agent-run","version":"1"}]"#,
+    )
+    .replace("repeat('11',32)", "repeat('22',32)");
+    let mut second_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect second production poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut second_connection)
+    .await
+    .expect("set second production runtime role");
+    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut second_connection)
+        .await
+        .expect("read second poll backend id");
+    let second_poll = tokio::spawn(async move {
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(second_sql))
+            .fetch_one(&mut second_connection)
+            .await
+    });
+
+    let mut second_waiting = false;
+    for _ in 0..20 {
+        second_waiting = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
+        )
+        .bind(second_pid)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect second assignment wait");
+        if second_waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        second_waiting,
+        "second poll must lock the next ready prefix before assignment blocks"
+    );
+
+    let mut cancellation = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect management cancellation caller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
+    )))
+    .execute(&mut cancellation)
+    .await
+    .expect("set management role for future-job cancellation");
+    let cancellation_result = tokio::time::timeout(
+        Duration::from_millis(100),
+        sqlx::query_scalar::<_, String>(
+            "SELECT cp_job_cancel_v1('tenant-a', 'future-priority', 'large queue regression')::text",
+        )
+        .fetch_one(&mut cancellation),
+    )
+    .await
+    .expect("future-dated work must not be candidate-locked")
+    .expect("future-job cancellation succeeds while polls wait");
+    assert!(
+        cancellation_result.contains("cancelled"),
+        "{cancellation_result}"
+    );
+
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut attempt_lock)
+        .await
+        .expect("release assignment insertion lock");
+    let first_response = first_poll
+        .await
+        .expect("join first poll")
+        .expect("first bounded poll completes");
+    let second_response = second_poll
+        .await
+        .expect("join second poll")
+        .expect("second bounded poll completes");
+    assert_eq!(
+        first_response.matches("\"job_id\"").count(),
+        16,
+        "{first_response}"
+    );
+    assert_eq!(
+        second_response.matches("\"job_id\"").count(),
+        16,
+        "{second_response}"
+    );
+    let leased: (i64, i64) = sqlx::query_as(
+        "SELECT count(*)::BIGINT, count(DISTINCT job_id)::BIGINT FROM job_attempts \
+         WHERE tenant_id = 'tenant-a' AND state = 'leased'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect distinct durable leases");
+    assert_eq!(leased, (32, 32));
+    let remaining_ready: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM jobs WHERE tenant_id = 'tenant-a' AND state = 'ready'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect remaining large queue");
+    assert_eq!(remaining_ready, 49_968);
+    let future_state: String = sqlx::query_scalar(
+        "SELECT state FROM jobs WHERE tenant_id = 'tenant-a' AND job_id = 'future-priority'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect cancelled future work");
+    assert_eq!(future_state, "cancelled");
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_counts_live_leases_from_an_older_session() {
+    let (pool, schema) = migrated_job_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    for job_id in ["older-session-lease", "new-session-candidate"] {
+        submit_dispatch_job(&pool, job_id, "agent-run", "standard", "create", None).await;
+    }
+    let old_process = "00000000-0000-4000-8000-000000000911";
+    let first = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_for_process_sql(
+            old_process,
+            "93",
+            "00000000-0000-4000-8000-000000000912",
+            1,
+            1,
+            None,
+            1,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("lease in first session");
+    let first: serde_json::Value = serde_json::from_str(&first).expect("parse first response");
+    let old_session = first["session"]["session_id"]
+        .as_str()
+        .expect("old session identifier");
+    let old_lease = first["leases"][0]["lease_id"]
+        .as_str()
+        .expect("old lease identifier");
+    sqlx::query("UPDATE runner_sessions SET opened_at = clock_timestamp() - interval '5 seconds' WHERE session_id = $1::uuid")
+        .bind(old_session)
+        .execute(&pool)
+        .await
+        .expect("make takeover eligible");
+
+    let new_process = "00000000-0000-4000-8000-000000000913";
+    let takeover = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_for_process_sql(
+            new_process,
+            "94",
+            "00000000-0000-4000-8000-000000000914",
+            1,
+            0,
+            None,
+            1,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("take over with a lower new-session revision");
+    let takeover: serde_json::Value = serde_json::from_str(&takeover).expect("parse takeover");
+    assert_eq!(takeover["leases"], serde_json::json!([]));
+    assert_eq!(takeover["session"]["generation"], 2);
+    let new_session = takeover["session"]["session_id"]
+        .as_str()
+        .expect("new session identifier");
+
+    sqlx::query(
+        "UPDATE job_attempts SET lease_expires_at = clock_timestamp() WHERE lease_id = $1::uuid",
+    )
+    .bind(old_lease)
+    .execute(&pool)
+    .await
+    .expect("expire older-session lease");
+    let after_expiry = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_for_process_sql(
+            new_process,
+            "95",
+            "00000000-0000-4000-8000-000000000915",
+            2,
+            1,
+            Some((new_session, 2)),
+            1,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("reuse capacity after older-session lease expiry");
+    let after_expiry: serde_json::Value =
+        serde_json::from_str(&after_expiry).expect("parse post-expiry response");
+    assert_eq!(
+        after_expiry["leases"]
+            .as_array()
+            .expect("lease array")
+            .len(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM job_attempts WHERE lease_id = $1::uuid")
+            .bind(old_lease)
+            .fetch_one(&pool)
+            .await
+            .expect("read old attempt state"),
+        "expired"
+    );
+    drop_schema(&pool, &schema).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
+async fn job_dispatch_records_version_one_lifecycle_reasons() {
+    let (pool, schema) = migrated_job_pool().await;
+    create_authorized_runner(&pool, &schema).await;
+    for job_id in [
+        "reason-success",
+        "reason-terminal",
+        "reason-retry",
+        "reason-release",
+    ] {
+        submit_dispatch_job(&pool, job_id, "agent-run", "standard", "create", None).await;
+    }
+    submit_dispatch_job_with_max_attempts(
+        &pool,
+        "reason-attempt-limit",
+        "agent-run",
+        "standard",
+        "create",
+        None,
+        1,
+    )
+    .await;
+    let process = "00000000-0000-4000-8000-000000000921";
+    let first = runtime_poll(
+        &pool,
+        &schema,
+        job_dispatch_poll_for_process_sql(
+            process,
+            "96",
+            "00000000-0000-4000-8000-000000000922",
+            1,
+            1,
+            None,
+            5,
+            0,
+            0,
+            r#"["standard"]"#,
+            r#"["create"]"#,
+            r#"[{"id":"agent-run","version":"1"}]"#,
+        ),
+    )
+    .await
+    .expect("assign lifecycle reason fixtures");
+    let first: serde_json::Value = serde_json::from_str(&first).expect("parse assignment response");
+    let session = first["session"]["session_id"]
+        .as_str()
+        .expect("session identifier");
+    let leases = first["leases"].as_array().expect("lease array");
+    assert_eq!(leases.len(), 5);
+    let lease_for = |job_id: &str| {
+        leases
+            .iter()
+            .find(|lease| lease["job_id"] == job_id)
+            .and_then(|lease| lease["lease_id"].as_str())
+            .expect("job lease identifier")
+    };
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM jobs WHERE state = 'leased' AND state_reason = 'assigned' AND state_changed_at >= submitted_at",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count assignment reasons"),
+        5
+    );
+    let reports = serde_json::json!([
+        {"job_id":"reason-success","lease_id":lease_for("reason-success"),"attempt_generation":1,"outcome":"succeeded","result_code":"DONE","cpu_milliseconds":1,"output_bytes":2},
+        {"job_id":"reason-terminal","lease_id":lease_for("reason-terminal"),"attempt_generation":1,"outcome":"failed_terminal","result_code":"TERMINAL","cpu_milliseconds":3,"output_bytes":4},
+        {"job_id":"reason-retry","lease_id":lease_for("reason-retry"),"attempt_generation":1,"outcome":"failed_retryable","result_code":"RETRY","cpu_milliseconds":5,"output_bytes":6},
+        {"job_id":"reason-attempt-limit","lease_id":lease_for("reason-attempt-limit"),"attempt_generation":1,"outcome":"failed_retryable","result_code":"RETRY_LIMIT","cpu_milliseconds":7,"output_bytes":8}
+    ]);
+    let releases = serde_json::json!([{
+        "job_id":"reason-release",
+        "lease_id":lease_for("reason-release"),
+        "attempt_generation":1
+    }]);
+    let transition_sql = job_dispatch_poll_for_process_sql(
+        process,
+        "97",
+        "00000000-0000-4000-8000-000000000923",
+        2,
+        2,
+        Some((session, 1)),
+        5,
+        0,
+        0,
+        r#"["standard"]"#,
+        r#"["create"]"#,
+        r#"[{"id":"agent-run","version":"1"}]"#,
+    )
+    .replace(
+        "'releases','[]'::jsonb",
+        &format!("'releases','{releases}'::jsonb"),
+    )
+    .replace(
+        "'terminal_reports','[]'::jsonb",
+        &format!("'terminal_reports','{reports}'::jsonb"),
+    );
+    runtime_poll(&pool, &schema, transition_sql)
+        .await
+        .expect("apply lifecycle transitions");
+    assert_eq!(
+        sqlx::query_as::<_, (Vec<String>, Vec<String>, i64)>(
+            "SELECT ARRAY(SELECT state FROM jobs ORDER BY job_id), \
+                    ARRAY(SELECT state_reason FROM jobs ORDER BY job_id), \
+                    (SELECT count(*) FROM jobs WHERE state_changed_at >= submitted_at)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read lifecycle reasons"),
+        (
+            vec![
+                "dead_letter",
+                "ready",
+                "ready",
+                "succeeded",
+                "failed_terminal"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            vec![
+                "attempt_limit",
+                "released",
+                "retryable_failure",
+                "succeeded",
+                "terminal_failure"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            5,
+        )
+    );
+    drop_schema(&pool, &schema).await;
 }
 
 fn candidate_assignment_poll_sql(digest_byte: &str, request_id: &str, sequence: i64) -> String {
@@ -1243,7 +2392,11 @@ async fn same_tenant_runners_skip_locked_candidates_without_duplicate_leases() {
         .fetch_one(&mut first_connection)
         .await
         .expect("read first poll backend id");
-    let first_sql = candidate_assignment_poll_sql("e1", "00000000-0000-4000-8000-000000000314", 2);
+    let first_sql = candidate_assignment_poll_sql("e1", "00000000-0000-4000-8000-000000000314", 2)
+        .replace(
+            "'configured_workspace_ceiling',1",
+            "'configured_workspace_ceiling',16",
+        );
     let first_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
             .fetch_one(&mut first_connection)

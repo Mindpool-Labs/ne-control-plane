@@ -339,6 +339,14 @@ phase 'run fleet store adapter tests'
 TEST_DATABASE_URL=$(tr -d '\r\n' < "$admin_database_url_file") \
   cargo test -p cp-postgres --test fleet_store -- --ignored --test-threads=1
 
+phase 'run job store adapter tests'
+TEST_DATABASE_URL=$(tr -d '\r\n' < "$admin_database_url_file") \
+  cargo test -p cp-postgres --test job_store -- --ignored --test-threads=1
+
+phase 'run job administration binary tests'
+TEST_DATABASE_URL=$(tr -d '\r\n' < "$admin_database_url_file") \
+  cargo test -p cp-server --test job_admin -- --ignored --test-threads=1
+
 phase 'run fleet mTLS listener tests'
 cargo test -p cp-server --test mtls -- --test-threads=1
 

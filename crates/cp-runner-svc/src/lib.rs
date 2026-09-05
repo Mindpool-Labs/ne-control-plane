@@ -1,6 +1,8 @@
 //! Private fleet-poll domain boundary.
 
 mod canonical;
+/// API-neutral job intake and lifecycle domain interfaces.
+pub mod job;
 mod service;
 
 pub use canonical::{ValidatedFleetPoll, parse_poll_body};

@@ -229,6 +229,42 @@ async fn migrated_store() -> (PostgresFleetStore, PgPool, String) {
         .await
         .expect("migrate schema");
     sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "CREATE FUNCTION cp_test_complete_job_fixture() RETURNS trigger \
+         LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $fixture$ \
+         DECLARE v_fingerprint BYTEA; v_now TIMESTAMPTZ := clock_timestamp(); \
+         BEGIN \
+             IF NEW.intake_version IS NULL THEN \
+                 v_fingerprint := decode(md5(NEW.tenant_id || ':' || NEW.job_id) || md5(NEW.job_id || ':' || NEW.tenant_id), 'hex'); \
+                 NEW.intake_version := 1; NEW.required_profile := 'standard'; \
+                 NEW.required_operation := 'create'; NEW.requested_not_before := NULL; \
+                 NEW.intake_fingerprint_sha256 := v_fingerprint; NEW.submitted_at := v_now; \
+                 NEW.submitted_by := 'test-fixture'; NEW.state_changed_at := v_now; \
+                 NEW.state_reason := CASE NEW.state \
+                     WHEN 'ready' THEN 'submitted' WHEN 'leased' THEN 'assigned' \
+                     WHEN 'succeeded' THEN 'succeeded' WHEN 'failed_terminal' THEN 'terminal_failure' \
+                     WHEN 'dead_letter' THEN 'attempt_limit' ELSE 'submitted' END; \
+                 EXECUTE pg_catalog.format( \
+                     'INSERT INTO %I.job_intake_keys VALUES ($1, $2, 1, $3, $4, NULL)', \
+                     TG_TABLE_SCHEMA \
+                 ) USING NEW.tenant_id, NEW.job_id, v_fingerprint, v_now; \
+             END IF; \
+             RETURN NEW; \
+         END $fixture$"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("create version-one job fixture adapter");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        "CREATE TRIGGER cp_test_complete_job_fixture \
+         BEFORE INSERT ON jobs FOR EACH ROW \
+         EXECUTE FUNCTION cp_test_complete_job_fixture()"
+            .to_owned(),
+    ))
+    .execute(&pool)
+    .await
+    .expect("install version-one job fixture adapter");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
         "INSERT INTO tenants (tenant_id,state,created_at,disabled_at) VALUES ('tenant-a','active',1,NULL); \
          INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) VALUES ('runner-a','tenant-a','active',1,1,NULL); \
          INSERT INTO runner_certificates (certificate_sha256,runner_id,tenant_id,state,created_at,revoked_at) VALUES (decode(repeat('ab',32),'hex'),'runner-a','tenant-a','active',1,NULL)".to_owned(),
@@ -303,11 +339,21 @@ fn contract_poll_for_process(
     request_id: &str,
     session: Option<(&str, u64)>,
 ) -> cp_runner_svc::ValidatedFleetPoll {
+    contract_poll_for_process_with_ceiling(process_instance_id, sequence, request_id, session, 1)
+}
+
+fn contract_poll_for_process_with_ceiling(
+    process_instance_id: &str,
+    sequence: u64,
+    request_id: &str,
+    session: Option<(&str, u64)>,
+    configured_workspace_ceiling: u32,
+) -> cp_runner_svc::ValidatedFleetPoll {
     let session = session.map_or_else(
         || "null".to_owned(),
         |(id, generation)| format!(r#"{{"session_id":"{id}","generation":{generation}}}"#),
     );
-    parse_poll_body(format!(r#"{{"protocol":{{"min_version":1,"max_version":1}},"process_instance_id":"{process_instance_id}","session":{session},"request_id":"{request_id}","sequence":{sequence},"capacity":{{"revision":{sequence},"configured_workspace_ceiling":1,"registered_workspaces":0,"resident_workspaces":0,"runnable_workspaces":0,"allocated_cpu_millicores":0,"allocated_memory_bytes":0,"warm_pool_reserved_slots":0,"profiles":["standard"],"operations":["create"]}},"supported_contracts":[{{"id":"ne.test.job","version":"v1"}}],"renewals":[],"releases":[],"terminal_reports":[]}}"#).as_bytes()).expect("valid lease-capable poll")
+    parse_poll_body(format!(r#"{{"protocol":{{"min_version":1,"max_version":1}},"process_instance_id":"{process_instance_id}","session":{session},"request_id":"{request_id}","sequence":{sequence},"capacity":{{"revision":{sequence},"configured_workspace_ceiling":{configured_workspace_ceiling},"registered_workspaces":0,"resident_workspaces":0,"runnable_workspaces":0,"allocated_cpu_millicores":0,"allocated_memory_bytes":0,"warm_pool_reserved_slots":0,"profiles":["standard"],"operations":["create"]}},"supported_contracts":[{{"id":"ne.test.job","version":"v1"}}],"renewals":[],"releases":[],"terminal_reports":[]}}"#).as_bytes()).expect("valid lease-capable poll")
 }
 
 fn release_poll_for_process(
@@ -886,17 +932,19 @@ async fn adapter_concurrent_same_sequence_replays_exact_identity_and_rejects_dis
     // The production mutation under test is an assignment plus receipt and
     // sequence advance. The barrier releases exact duplicate calls together;
     // only one may make that mutation and the other must replay it.
-    let duplicate_a = contract_poll_for_process(
+    let duplicate_a = contract_poll_for_process_with_ceiling(
         process_id,
         2,
         "550e8400-e29b-41d4-a716-446655440063",
         Some((&session_id, 1)),
+        2,
     );
-    let duplicate_b = contract_poll_for_process(
+    let duplicate_b = contract_poll_for_process_with_ceiling(
         process_id,
         2,
         "550e8400-e29b-41d4-a716-446655440063",
         Some((&session_id, 1)),
+        2,
     );
     let duplicate_barrier = Arc::new(Barrier::new(3));
     let duplicate_first_store = store.clone();
@@ -972,17 +1020,19 @@ async fn adapter_concurrent_same_sequence_replays_exact_identity_and_rejects_dis
     .execute(&pool)
     .await
     .expect("create the distinct-identity race assignment fixture");
-    let distinct_a = contract_poll_for_process(
+    let distinct_a = contract_poll_for_process_with_ceiling(
         process_id,
         3,
         "550e8400-e29b-41d4-a716-446655440064",
         Some((&session_id, 1)),
+        2,
     );
-    let distinct_b = contract_poll_for_process(
+    let distinct_b = contract_poll_for_process_with_ceiling(
         process_id,
         3,
         "550e8400-e29b-41d4-a716-446655440065",
         Some((&session_id, 1)),
+        2,
     );
     let distinct_barrier = Arc::new(Barrier::new(3));
     let distinct_first_store = store.clone();
@@ -1181,6 +1231,15 @@ async fn adapter_release_never_returns_the_released_job_in_the_same_response() {
         .as_str()
         .expect("lease identifier")
         .to_owned();
+    assert_eq!(
+        sqlx::query_as::<_, (String, bool)>(
+            "SELECT state_reason, state_changed_at >= submitted_at FROM jobs WHERE job_id = 'job-release'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read assignment lifecycle metadata"),
+        ("assigned".to_owned(), true)
+    );
     // The production mutation is release-to-ready. Candidate selection must
     // remain pre-release, so this same response cannot lease the released job.
     let FleetStoreOutcome::Accepted(released) = store
@@ -1205,8 +1264,10 @@ async fn adapter_release_never_returns_the_released_job_in_the_same_response() {
     );
     assert_eq!(released.effects().released_leases(), 1);
     assert_eq!(
-        sqlx::query_as::<_, (String, String, i64)>(
+        sqlx::query_as::<_, (String, String, bool, String, i64)>(
             "SELECT (SELECT state FROM jobs WHERE tenant_id = 'tenant-a' AND job_id = 'job-release'), \
+                    (SELECT state_reason FROM jobs WHERE tenant_id = 'tenant-a' AND job_id = 'job-release'), \
+                    (SELECT state_changed_at >= submitted_at FROM jobs WHERE tenant_id = 'tenant-a' AND job_id = 'job-release'), \
                     (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
                     (SELECT count(*)::BIGINT FROM job_attempts WHERE state = 'leased')",
         )
@@ -1214,7 +1275,13 @@ async fn adapter_release_never_returns_the_released_job_in_the_same_response() {
         .fetch_one(&pool)
         .await
         .expect("read durable release state"),
-        ("ready".to_owned(), "released".to_owned(), 0)
+        (
+            "ready".to_owned(),
+            "released".to_owned(),
+            true,
+            "released".to_owned(),
+            0,
+        )
     );
     drop_schema(&pool, &schema).await;
 }
@@ -1461,6 +1528,16 @@ async fn adapter_terminal_result_is_idempotent_but_conflicting_result_is_rejecte
     };
     assert_eq!(completed.accepted_sequence, 2);
     assert_eq!(completed.effects().completed_leases(), 1);
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, bool)>(
+            "SELECT state, state_reason, state_changed_at >= submitted_at \
+             FROM jobs WHERE job_id = 'job-terminal-idempotency'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read success lifecycle metadata"),
+        ("succeeded".to_owned(), "succeeded".to_owned(), true)
+    );
     let terminal_before: (String, String, i64, i64, i64) = sqlx::query_as(
         "SELECT state, terminal_result_code, cpu_milliseconds, output_bytes, \
                 (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-terminal-idempotency') \
@@ -1610,12 +1687,20 @@ async fn adapter_expiry_requeues_once_then_dead_letters_at_the_maximum_attempt()
         "recovered job was not in the pre-time candidate set"
     );
     assert_eq!(
-        sqlx::query_as::<_, (String, String, i64)>(
+        sqlx::query_as::<_, (String, String, bool, String, i64)>(
             "SELECT (SELECT state FROM jobs WHERE job_id = 'job-expiry-requeue'), \
+                    (SELECT state_reason FROM jobs WHERE job_id = 'job-expiry-requeue'), \
+                    (SELECT state_changed_at >= submitted_at FROM jobs WHERE job_id = 'job-expiry-requeue'), \
                     (SELECT state FROM job_attempts WHERE lease_id = $1::uuid), \
                     (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-expiry-requeue')",
         ).bind(&first_lease).fetch_one(&pool).await.expect("read once-requeued state"),
-        ("ready".to_owned(), "expired".to_owned(), 1)
+        (
+            "ready".to_owned(),
+            "lease_expired".to_owned(),
+            true,
+            "expired".to_owned(),
+            1,
+        )
     );
     let FleetStoreOutcome::Accepted(second) = store
         .poll(
@@ -1662,13 +1747,22 @@ async fn adapter_expiry_requeues_once_then_dead_letters_at_the_maximum_attempt()
     };
     assert!(recovered_twice.leases.is_empty());
     assert_eq!(
-        sqlx::query_as::<_, (String, i64, Vec<String>, Vec<i32>)>(
+        sqlx::query_as::<_, (String, String, bool, i64, Vec<String>, Vec<i32>)>(
             "SELECT (SELECT state FROM jobs WHERE job_id = 'job-expiry-requeue'), \
+                    (SELECT state_reason FROM jobs WHERE job_id = 'job-expiry-requeue'), \
+                    (SELECT state_changed_at >= submitted_at FROM jobs WHERE job_id = 'job-expiry-requeue'), \
                     (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id = 'job-expiry-requeue'), \
                     ARRAY(SELECT state FROM job_attempts WHERE job_id = 'job-expiry-requeue' ORDER BY attempt_generation), \
                     ARRAY(SELECT attempt_generation FROM job_attempts WHERE job_id = 'job-expiry-requeue' ORDER BY attempt_generation)",
         ).fetch_one(&pool).await.expect("read maximum-expiry durable state"),
-        ("dead_letter".to_owned(), 2, vec!["expired".to_owned(), "expired".to_owned()], vec![1, 2]),
+        (
+            "dead_letter".to_owned(),
+            "attempt_limit".to_owned(),
+            true,
+            2,
+            vec!["expired".to_owned(), "expired".to_owned()],
+            vec![1, 2],
+        ),
         "expiry creates exactly one new generation and then closes the job at its configured maximum"
     );
     drop_schema(&pool, &schema).await;
@@ -2195,7 +2289,7 @@ async fn adapter_lifecycle_writers_race_poll_without_stale_or_partial_authorizat
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL for a disposable PostgreSQL cluster"]
-async fn adapter_many_same_tenant_runners_progress_while_one_poll_holds_candidate_locks() {
+async fn adapter_same_tenant_peers_progress_while_first_poll_waits_on_recovery() {
     let (store, pool, schema) = migrated_store().await;
     sqlx::raw_sql(sqlx::AssertSqlSafe(
         "INSERT INTO runners (runner_id,tenant_id,state,created_at,updated_at,revoked_at) VALUES \
@@ -2232,19 +2326,19 @@ async fn adapter_many_same_tenant_runners_progress_while_one_poll_holds_candidat
         first_store
             .poll(
                 FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
-                &contract_poll_for_process(
+                &contract_poll_for_process_with_ceiling(
                     "550e8400-e29b-41d4-a716-446655440184",
                     1,
                     "550e8400-e29b-41d4-a716-446655440185",
                     None,
+                    16,
                 ),
             )
             .await
     });
     wait_for_fleet_poll_lock(&pool).await;
-    // The first poll now holds all ready candidate job locks and waits only on
-    // recovery. The shared tenant authorization lock must not serialize the
-    // three independent same-tenant adapter polls below.
+    // The first poll waits on recovery. The shared tenant authorization lock
+    // must not serialize the three independent same-tenant adapter polls below.
     let barrier = Arc::new(Barrier::new(4));
     let mut others = Vec::new();
     for (certificate, process_id, request_id) in [
@@ -2290,6 +2384,7 @@ async fn adapter_many_same_tenant_runners_progress_while_one_poll_holds_candidat
         !first.is_finished(),
         "first poll remains behind the recovery barrier while peer polls have committed"
     );
+    let mut peer_job_ids = Vec::new();
     for outcome in outcomes {
         let FleetStoreOutcome::Accepted(response) = outcome.expect("peer adapter poll") else {
             unreachable!("peer runner receives a valid accepted response")
@@ -2298,11 +2393,19 @@ async fn adapter_many_same_tenant_runners_progress_while_one_poll_holds_candidat
             response.replay_status,
             ne_protocol::fleet::FleetReplayStatus::Fresh
         );
-        assert!(
-            response.leases.is_empty(),
-            "first poll owns the skip-locked candidate set"
+        assert_eq!(
+            response.leases.len(),
+            1,
+            "each ceiling-one peer leases one job while the first poll waits on recovery"
         );
+        peer_job_ids.push(response_identifier(
+            serde_json::to_value(&response.leases[0]).expect("serialize peer lease"),
+            "job_id",
+        ));
     }
+    peer_job_ids.sort();
+    peer_job_ids.dedup();
+    assert_eq!(peer_job_ids.len(), 3, "peer leases are distinct");
     sqlx::raw_sql("UPDATE job_attempts SET state = 'expired', closed_at = clock_timestamp() WHERE lease_id = '550e8400-e29b-41d4-a716-446655440183'::uuid; UPDATE jobs SET state = 'dead_letter', closed_at = clock_timestamp() WHERE job_id = 'recovery-blocker'; COMMIT")
         .execute(&mut blocker)
         .await
@@ -2314,19 +2417,20 @@ async fn adapter_many_same_tenant_runners_progress_while_one_poll_holds_candidat
     else {
         unreachable!("first poll remains a valid accepted response")
     };
-    assert_eq!(first_response.leases.len(), 16);
+    assert_eq!(first_response.leases.len(), 14);
     assert_eq!(
-        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
             "SELECT (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id LIKE 'shared-%' AND runner_id = 'runner-a' AND state = 'leased'), \
                     (SELECT count(*)::BIGINT FROM job_attempts WHERE job_id LIKE 'shared-%' AND state = 'leased'), \
+                    (SELECT count(DISTINCT job_id)::BIGINT FROM job_attempts WHERE job_id LIKE 'shared-%' AND state = 'leased'), \
                     (SELECT count(*)::BIGINT FROM runner_capacity_current WHERE runner_id IN ('runner-b','runner-c','runner-d')), \
                     (SELECT count(*)::BIGINT FROM runner_poll_receipts WHERE runner_id IN ('runner-b','runner-c','runner-d'))",
         )
         .fetch_one(&pool)
         .await
         .expect("read durable same-tenant concurrency state"),
-        (16, 16, 3, 3),
-        "peer progress creates capacity and receipts but no duplicate candidate assignment"
+        (14, 17, 17, 3, 3),
+        "peer progress creates durable distinct leases, capacities, and receipts"
     );
     drop_schema(&pool, &schema).await;
 }
@@ -3940,11 +4044,12 @@ async fn adapter_operation_and_recovery_lock_shared_jobs_in_one_global_order() {
     let FleetStoreOutcome::Accepted(first) = store
         .poll(
             FleetPrincipal::from_certificate_sha256([0xabu8; 32]),
-            &contract_poll_for_process(
+            &contract_poll_for_process_with_ceiling(
                 "550e8400-e29b-41d4-a716-446655440401",
                 1,
                 "550e8400-e29b-41d4-a716-446655440402",
                 None,
+                2,
             ),
         )
         .await

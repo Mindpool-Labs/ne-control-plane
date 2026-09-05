@@ -36,13 +36,31 @@ initial assessment within **7 days**.
 
 ## Scope
 
-In scope, once implemented:
+In scope now:
 
-- The control plane API, attestation policy engine, and key-release path.
-- The runner registry and job dispatcher.
-- Audit aggregation, signature validation, and Merkle chain continuity.
-- Identity, RBAC, and tenant isolation.
-- Reference deployment artifacts for self-hosted installs.
+- The mTLS control plane API, attestation checks, and key-release path.
+- The durable runner registry, capacity reports, pull-based job dispatcher,
+  leases, retries, and terminal lifecycle.
+- The tenant-scoped local job CLI, API-neutral job service, management database
+  routines, permanent job identity, and ready-job cancellation.
+- Tenant isolation in the implemented authorization, key-release, fleet, and
+  job-management paths.
+- The reference integration and load-validation artifacts.
+
+Future scope, when implemented:
+
+- Operator identity, RBAC, a management API, and a UI.
+- Signed audit ingestion, signature validation, and Merkle chain continuity.
+- Policy authoring and lifecycle.
+- Evidence and WORM export.
+- High availability, backup and restore, and production deployment artifacts.
+
+The local job CLI uses a protected administrative PostgreSQL credential. Its
+`db:<session_user>` submission and cancellation fields are operational
+attribution, not signed audit evidence. The `cp_job_management` role removes
+direct table access from the normal CLI path, but the current administrative
+credential can also assume the control-plane owner role. This is not the
+least-privilege login boundary required for a future management API.
 
 Out of scope (but welcome as standard issues):
 

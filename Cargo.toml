@@ -54,6 +54,9 @@ tokio = { version = "1.43", features = ["full"] }
 # async and object-safe. Native `async fn` in traits is not `dyn`-compatible.
 async-trait = "0.1"
 
+# RFC 3339 parsing for normalized durable job-intake timestamps.
+chrono = { version = "=0.4.42", default-features = false, features = ["std", "serde"] }
+
 # HTTP server.
 axum = "0.8"
 tower = { version = "0.5", features = ["limit"] }

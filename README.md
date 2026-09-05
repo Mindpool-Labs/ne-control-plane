@@ -1,8 +1,8 @@
 # NeuronEdge Enclave Control Plane
 
-This private BSL-1.1 repository contains the verified pre-GA runner-enrollment
-and key-release slice. It is not a full control-plane GA product or a public
-distribution.
+This private BSL-1.1 repository contains the verified pre-GA runner-enrollment,
+key-release, and fleet-dispatch slices. It is not a full control-plane GA
+product or a public distribution.
 
 ## Implemented slice
 
@@ -20,10 +20,19 @@ The current key-release service has these production-shaped controls:
 - An external KMS reference proof. The service uses HTTPS OpenBao Transit to
   wrap and unwrap data-encryption keys with the authenticated snapshot binding.
   OpenBao is the verified reference, not a required product dependency.
+- A durable fleet registry and pull-based dispatcher. Active mTLS runners report
+  versioned capacity, contracts, profiles, and operations through
+  `POST /v1/fleet/poll`. PostgreSQL assigns only compatible, ready work within
+  the runner's free one-slot capacity and preserves one current lease per job.
+- Tenant-scoped local job management. An approved database operator can submit
+  strict version-one scheduling envelopes, show the job and ordered attempt
+  history, and cancel ready work without direct SQL.
 
-The service has no fleet control, audit aggregation, policy authoring, evidence
-export, operator authentication or UI, or high availability. These functions
-are explicitly absent from this pre-GA slice.
+The service has no management HTTP API or UI, operator identity system or RBAC,
+signed audit ingestion, policy authoring, evidence export, or high availability.
+These functions are explicitly absent from this pre-GA slice. Job intake stores
+and dispatches a scheduling envelope and payload digest; it does not store,
+deliver, or execute the payload.
 
 The mTLS certificate maps to an enrolled verified identity. It does not prove
 that the TLS private key is physically inside a TEE, prevent a deliberate relay
@@ -73,9 +82,10 @@ these paths:
 | API server private key | `/run/secrets/server-key.pem` |
 | Runner CA bundle | `/run/secrets/runner-ca.pem` |
 
-Bootstrap two capability roles once: `cp_server_runtime` is a NOLOGIN,
-non-superuser capability role; `cp_control_plane_owner` is a separate NOLOGIN
-function owner. The migrator is a member of the owner role. Create a separate
+Bootstrap three capability roles once: `cp_server_runtime` is a NOLOGIN,
+non-superuser serving role; `cp_control_plane_owner` is a separate NOLOGIN
+function owner; and `cp_job_management` is a NOLOGIN job-management role. The
+migrator is a member of the owner and job-management roles. Create a separate
 LOGIN role that is a member of `cp_server_runtime` for `serve`. Do not use the
 serving login for migrations or lifecycle administration. Mount URL and token
 files read-only, with mode `0400` or stricter, and rotate each login/token by
@@ -93,10 +103,21 @@ CREATE ROLE cp_server_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
   NOINHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE cp_control_plane_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
   NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE cp_job_management NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOINHERIT NOREPLICATION NOBYPASSRLS;
 GRANT cp_control_plane_owner TO migration_login;
+GRANT cp_job_management TO migration_login;
 GRANT cp_server_runtime TO serving_login;
 REVOKE CREATE ON SCHEMA app_schema FROM PUBLIC;
 ```
+
+`cp_job_management` can execute only the security-definer routines for job
+submit, query, attempt query, and ready-job cancellation. It has no direct table
+rights, and `cp_server_runtime` does not receive this capability. This role
+limits the normal CLI path. It does not make the existing administrative
+credential least-privileged because that credential can also assume
+`cp_control_plane_owner`. A future management API needs a separate restricted
+login that cannot assume the owner role.
 
 Before migration, verify that `PUBLIC` has no `CREATE` privilege on the
 application schema. The migration rejects that state rather than changing it:
@@ -162,8 +183,9 @@ does not automatically unwrap or migrate a v1 seal.
 
 ## API and lifecycle administration
 
-Production exposes `POST /v2/seal/wrap-dek` and
-`POST /v2/seal/release-dek`. It exposes no v1 key-release route. The explicit
+Production exposes `POST /v1/fleet/poll`, `POST /v2/seal/wrap-dek`, and
+`POST /v2/seal/release-dek`. It exposes no management job endpoint and no v1
+key-release route. In particular, `/v1/fleet/jobs` is absent. The explicit
 development migration mode uses an ephemeral development authorizer and a
 loopback-only listener; it is not a production fallback.
 
@@ -176,6 +198,7 @@ authorization records:
 - `certificate rotate` and `certificate revoke`
 - `binding revoke`
 - `grant create` and `grant revoke`
+- `job submit`, `job show`, and `job cancel`
 
 Enrollment validates the configured runner CA chain, stores an exact leaf
 certificate fingerprint, parses strict policy and evidence inputs, checks an
@@ -185,6 +208,57 @@ key. Lifecycle commands report a stable affected identifier and final state;
 they do not print secret material or a complete certificate fingerprint.
 Use `--admin-database-url-file /run/secrets/admin-database-url` for every
 lifecycle command. The serving command accepts only `--database-url-file`.
+
+The job commands are local and non-listening:
+
+```sh
+cp-server job submit \
+  --admin-database-url-file /run/secrets/admin-database-url \
+  --tenant-id tenant-a \
+  --input-file job.json
+
+cp-server job show \
+  --admin-database-url-file /run/secrets/admin-database-url \
+  --tenant-id tenant-a \
+  --job-id job-2026-0001
+
+cp-server job cancel \
+  --admin-database-url-file /run/secrets/admin-database-url \
+  --tenant-id tenant-a \
+  --job-id job-2026-0001 \
+  --reason "operator request"
+```
+
+`job submit` accepts strict JSON with no duplicate or unknown keys:
+
+```json
+{
+  "intake_version": 1,
+  "job_id": "job-2026-0001",
+  "contract": { "id": "agent-run", "version": "1" },
+  "payload_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "required_profile": "standard",
+  "required_operation": "execute",
+  "priority": 0,
+  "not_before": null,
+  "max_attempts": 3
+}
+```
+
+The tenant and job ID form the durable key. An exact repeat is a replay and
+does not create new work. A changed repeat is a conflict. The ID stays reserved
+after retained job history is removed and cannot be reused. Submission requires
+an active tenant. Query and cancellation remain tenant-scoped. Only a `ready`
+job can be cancelled; a leased job cannot be cancelled in this slice. `job
+show` returns the current state and the retained attempts in generation order.
+Lifecycle state covers `ready`, `leased`, `succeeded`, `failed_terminal`,
+`dead_letter`, and `cancelled`, with reasons for release, lease expiry,
+retryable failure, terminal failure, and attempt exhaustion.
+
+Submission and cancellation record the authenticated database session as
+`db:<session_user>`. This is operational attribution. It is not a user identity,
+a signed audit event, or tamper-evident evidence. Shared database logins produce
+shared attribution.
 
 Release verifies the mTLS principal, evidence, durable authorization, immutable
 snapshot binding, and restore grant before it claims the nonce or calls the
@@ -231,7 +305,10 @@ in GitHub Actions, and removes its scoped containers and temporary files when
 it exits. It proves the v2 mTLS path, restart durability, denied release after
 revocation on a retained TLS connection, KMS and PostgreSQL outage atomicity,
 one immutable binding winner under a controlled race, and a real fleet mTLS
-and PostgreSQL lifecycle test. This is local,
+and PostgreSQL lifecycle test. The fleet proof submits through the local CLI,
+uses two mTLS runners, verifies tenant isolation and safe replay, exercises
+release and reassignment after restart, completes work, cancels separate ready
+work, and checks the durable single-current-lease invariant. This is local,
 production-shaped evidence, not a full control-plane GA or a production
 deployment validation.
 
