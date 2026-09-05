@@ -5,9 +5,10 @@ pub(crate) mod common;
 
 use std::{
     env,
+    ffi::OsString,
     net::TcpListener as StdTcpListener,
     path::PathBuf,
-    process::Stdio,
+    process::{Output, Stdio},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -18,12 +19,15 @@ use common::{
     OpenBaoPauseGuard, RunningServer, enroll_runner_as, evidence, issue_grant_for_runner, migrate,
     policy, runtime_client, unique_suffix, wrap_seal_for,
 };
+use cp_postgres::PostgresJobStore;
+use cp_runner_svc::job::{JobEnvelopeV1, JobService, OperatorContext, SubmitJobOutcome, TenantId};
 use ed25519_dalek::SigningKey;
 use ne_protocol::fleet::{
     FLEET_PROTOCOL_V1, FleetPollRequest, FleetPollResponse, FleetProtocolRange, FleetReplayStatus,
     FleetResultCode, FleetUuid, JobContract, LeaseRelease, LeaseRenewal, RunnerCapacity,
     TerminalOutcome, TerminalReport,
 };
+use ne_protocol::profile::{ExecutionProfile, WorkspaceOperation};
 use ne_seal::key_release::ControlPlaneKeyRelease;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -382,6 +386,292 @@ async fn fleet_mtls_postgres_persists_lease_mutations_and_restart() -> Result<()
         .await?;
     if !duplicate_response.status().is_success() {
         bail!("duplicate terminal report was not idempotently acknowledged")
+    }
+    restarted.stop().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the integration environment"]
+async fn local_job_intake_drives_two_runner_durable_lifecycle() -> Result<()> {
+    let environment = Environment::from_env()?;
+    let certificates = Certificates::new()?;
+    let names = Names::new()?;
+    let tenant_b = format!("{}-b", names.tenant);
+    let cancelled_job = format!("{}-cancelled", names.job);
+    let admin = environment.admin_pool().await?;
+    expect_admin_success(
+        tenant_create(&environment, &names.tenant).await?,
+        &format!("{} active", names.tenant),
+    )?;
+    expect_admin_success(
+        tenant_create(&environment, &tenant_b).await?,
+        &format!("{tenant_b} active"),
+    )?;
+    seed_additional_runner(
+        &admin,
+        &names.tenant,
+        &names.runner,
+        &certificates.client_fingerprint(),
+    )
+    .await?;
+    seed_additional_runner(
+        &admin,
+        &names.tenant,
+        &names.secondary_runner,
+        &certificates.secondary_client_fingerprint(),
+    )
+    .await?;
+
+    let directory = TempDir::new()?;
+    let input_file = directory.path().join("job.json");
+    write_job_input(&input_file, &names.job, 0)?;
+    expect_admin_success(
+        job_submit(&environment, &names.tenant, &input_file).await?,
+        &format!(
+            "tenant={} job={} state=ready intake=created",
+            names.tenant, names.job
+        ),
+    )?;
+    expect_admin_success(
+        job_submit(&environment, &tenant_b, &input_file).await?,
+        &format!(
+            "tenant={tenant_b} job={} state=ready intake=created",
+            names.job
+        ),
+    )?;
+    expect_admin_success(
+        job_submit(&environment, &names.tenant, &input_file).await?,
+        &format!(
+            "tenant={} job={} state=ready intake=replayed",
+            names.tenant, names.job
+        ),
+    )?;
+    write_job_input(&input_file, &names.job, 1)?;
+    expect_admin_failure(
+        job_submit(&environment, &names.tenant, &input_file).await?,
+        "Error: job identifier conflicts with existing intake",
+    )?;
+    write_job_input(&input_file, &names.job, 0)?;
+
+    let client = certificates.client("client.pem", "client-key.pem")?;
+    let secondary_client = certificates.client("secondary.pem", "secondary-key.pem")?;
+    let process_a1 = FleetUuid::new_v4();
+    let process_a2 = FleetUuid::new_v4();
+    let mut server = Server::start(&environment, &certificates).await?;
+    let zero = post(
+        &client,
+        &server,
+        &dispatch_poll(
+            process_a1,
+            None,
+            1,
+            FleetUuid::new_v4(),
+            0,
+            vec![ExecutionProfile::Standard],
+            vec![WorkspaceOperation::Execute],
+        ),
+        false,
+    )
+    .await?;
+    if !zero.leases.is_empty() {
+        bail!("zero runner capacity received work")
+    }
+    let mismatch = post(
+        &client,
+        &server,
+        &dispatch_poll(
+            process_a1,
+            Some(zero.session.clone()),
+            2,
+            FleetUuid::new_v4(),
+            1,
+            vec![ExecutionProfile::ConfidentialAzure],
+            vec![WorkspaceOperation::Execute],
+        ),
+        false,
+    )
+    .await?;
+    if !mismatch.leases.is_empty() {
+        bail!("capability-mismatched runner received work")
+    }
+    let first = post(
+        &client,
+        &server,
+        &dispatch_poll(
+            process_a1,
+            Some(mismatch.session.clone()),
+            3,
+            FleetUuid::new_v4(),
+            1,
+            vec![ExecutionProfile::Standard],
+            vec![WorkspaceOperation::Execute],
+        ),
+        false,
+    )
+    .await?;
+    let first_lease = first
+        .leases
+        .first()
+        .ok_or_else(|| anyhow!("runner A1 did not receive generation 1"))?
+        .clone();
+    if first_lease.attempt_generation != 1 {
+        bail!("runner A1 received an unexpected attempt generation")
+    }
+
+    server.stop().await?;
+    let mut restarted = Server::start(&environment, &certificates).await?;
+    let mut release = dispatch_poll(
+        process_a1,
+        Some(first.session.clone()),
+        4,
+        FleetUuid::new_v4(),
+        1,
+        vec![ExecutionProfile::Standard],
+        vec![WorkspaceOperation::Execute],
+    );
+    release.releases = vec![LeaseRelease {
+        job_id: first_lease.job_id.clone(),
+        lease_id: first_lease.lease_id,
+        attempt_generation: first_lease.attempt_generation,
+    }];
+    let released = post(&client, &restarted, &release, false).await?;
+    if !released.leases.is_empty() {
+        bail!("runner A1 release was reassigned in the same response")
+    }
+    let second = post(
+        &secondary_client,
+        &restarted,
+        &dispatch_poll(
+            process_a2,
+            None,
+            1,
+            FleetUuid::new_v4(),
+            1,
+            vec![ExecutionProfile::Standard],
+            vec![WorkspaceOperation::Execute],
+        ),
+        false,
+    )
+    .await?;
+    let second_lease = second
+        .leases
+        .first()
+        .ok_or_else(|| anyhow!("runner A2 did not receive generation 2"))?
+        .clone();
+    if second_lease.attempt_generation != 2 {
+        bail!("runner A2 did not receive generation 2")
+    }
+    let mut completed = dispatch_poll(
+        process_a2,
+        Some(second.session.clone()),
+        2,
+        FleetUuid::new_v4(),
+        1,
+        vec![ExecutionProfile::Standard],
+        vec![WorkspaceOperation::Execute],
+    );
+    completed.terminal_reports = vec![terminal_report(
+        &second_lease,
+        TerminalOutcome::Succeeded,
+        "OK",
+    )?];
+    post(&secondary_client, &restarted, &completed, false).await?;
+
+    let tenant_a_view =
+        expect_admin_json(job_show(&environment, &names.tenant, &names.job).await?)?;
+    if tenant_a_view["job"]["state"] != "succeeded"
+        || tenant_a_view["attempts"][0]["attempt_generation"] != 1
+        || tenant_a_view["attempts"][0]["state"] != "released"
+        || tenant_a_view["attempts"][1]["attempt_generation"] != 2
+        || tenant_a_view["attempts"][1]["state"] != "succeeded"
+    {
+        bail!("tenant A query did not return ordered released and succeeded attempts")
+    }
+    let isolated_tenant_view =
+        expect_admin_json(job_show(&environment, &tenant_b, &names.job).await?)?;
+    if isolated_tenant_view["job"]["state"] != "ready"
+        || isolated_tenant_view["attempts"] != serde_json::json!([])
+    {
+        bail!("tenant B same-name job did not remain independently ready")
+    }
+
+    write_job_input(&input_file, &cancelled_job, 0)?;
+    expect_admin_success(
+        job_submit(&environment, &names.tenant, &input_file).await?,
+        &format!(
+            "tenant={} job={cancelled_job} state=ready intake=created",
+            names.tenant
+        ),
+    )?;
+    expect_admin_success(
+        job_cancel(
+            &environment,
+            &names.tenant,
+            &cancelled_job,
+            "integration operator request",
+        )
+        .await?,
+        &format!(
+            "tenant={} job={cancelled_job} state=cancelled cancellation=cancelled",
+            names.tenant
+        ),
+    )?;
+    for (runner_client, request) in [
+        (
+            &client,
+            dispatch_poll(
+                process_a1,
+                Some(first.session),
+                5,
+                FleetUuid::new_v4(),
+                1,
+                vec![ExecutionProfile::Standard],
+                vec![WorkspaceOperation::Execute],
+            ),
+        ),
+        (
+            &secondary_client,
+            dispatch_poll(
+                process_a2,
+                Some(second.session),
+                3,
+                FleetUuid::new_v4(),
+                1,
+                vec![ExecutionProfile::Standard],
+                vec![WorkspaceOperation::Execute],
+            ),
+        ),
+    ] {
+        if !post(runner_client, &restarted, &request, false)
+            .await?
+            .leases
+            .is_empty()
+        {
+            bail!("cancelled work was assigned")
+        }
+    }
+    let cancelled_view =
+        expect_admin_json(job_show(&environment, &names.tenant, &cancelled_job).await?)?;
+    if cancelled_view["job"]["state"] != "cancelled"
+        || cancelled_view["job"]["state_reason"] != "operator_cancelled"
+        || cancelled_view["job"]["cancellation_reason"] != "integration operator request"
+        || cancelled_view["job"]["cancelled_by"].as_str().is_none()
+        || cancelled_view["job"]["state_changed_at"].as_str().is_none()
+        || cancelled_view["job"]["closed_at"].as_str().is_none()
+    {
+        bail!("cancelled job query omitted actor, reason, or timestamps")
+    }
+    let one_live_lease: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS ( \
+             SELECT tenant_id, job_id FROM job_attempts WHERE state = 'leased' \
+             GROUP BY tenant_id, job_id HAVING count(*) > 1 \
+         )",
+    )
+    .fetch_one(&admin)
+    .await?;
+    if !one_live_lease {
+        bail!("a tenant job has more than one live lease")
     }
     restarted.stop().await?;
     Ok(())
@@ -1707,8 +1997,8 @@ fn poll(
             allocated_cpu_millicores: 0,
             allocated_memory_bytes: 0,
             warm_pool_reserved_slots: 0,
-            profiles: Vec::new(),
-            operations: Vec::new(),
+            profiles: vec![ExecutionProfile::Standard],
+            operations: vec![WorkspaceOperation::Execute],
         },
         supported_contracts: vec![
             JobContract::new(CONTRACT_ID, CONTRACT_VERSION).expect("contract"),
@@ -1717,6 +2007,22 @@ fn poll(
         releases: Vec::new(),
         terminal_reports: Vec::new(),
     }
+}
+
+fn dispatch_poll(
+    process: FleetUuid,
+    session: Option<ne_protocol::fleet::FleetSession>,
+    sequence: u64,
+    request_id: FleetUuid,
+    configured_workspace_ceiling: u32,
+    profiles: Vec<ExecutionProfile>,
+    operations: Vec<WorkspaceOperation>,
+) -> FleetPollRequest {
+    let mut request = poll(process, session, sequence, request_id);
+    request.capacity.configured_workspace_ceiling = configured_workspace_ceiling;
+    request.capacity.profiles = profiles;
+    request.capacity.operations = operations;
+    request
 }
 
 async fn post(
@@ -1782,9 +2088,153 @@ async fn seed_additional_runner(
 }
 
 async fn seed_job(pool: &PgPool, tenant: &str, job: &str) -> Result<()> {
-    sqlx::query("INSERT INTO jobs (tenant_id, job_id, contract_id, contract_version, payload_sha256, required_slots, priority, ready_at, max_attempts, state, closed_at) VALUES ($1, $2, $3, $4, decode(repeat('11', 32), 'hex'), 1, 0, clock_timestamp(), 2, 'ready', NULL)")
-        .bind(tenant).bind(job).bind(CONTRACT_ID).bind(CONTRACT_VERSION).execute(pool).await?;
+    let context = OperatorContext::database_session(TenantId::try_from(tenant.to_owned())?);
+    let service = JobService::new(Arc::new(PostgresJobStore::new(pool.clone())));
+    let outcome = service
+        .submit(
+            &context,
+            JobEnvelopeV1 {
+                intake_version: 1,
+                job_id: job.to_owned(),
+                contract: JobContract::new(CONTRACT_ID, CONTRACT_VERSION)?,
+                payload_sha256: "11".repeat(32),
+                required_profile: ExecutionProfile::Standard,
+                required_operation: WorkspaceOperation::Execute,
+                priority: 0,
+                not_before: None,
+                max_attempts: 2,
+            },
+        )
+        .await?;
+    if !matches!(outcome, SubmitJobOutcome::Created(_)) {
+        bail!("integration job fixture was not newly created")
+    }
     Ok(())
+}
+
+async fn run_admin(environment: &Environment, arguments: Vec<OsString>) -> Result<Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cp-server"));
+    command
+        .args(arguments)
+        .arg("--admin-database-url-file")
+        .arg(&environment.admin_database_url_file)
+        .env_remove("DATABASE_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+        .output()
+        .await
+        .context("run cp-server administration")
+}
+
+async fn tenant_create(environment: &Environment, tenant: &str) -> Result<Output> {
+    run_admin(
+        environment,
+        ["tenant", "create", "--tenant-id", tenant]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+    )
+    .await
+}
+
+async fn job_submit(
+    environment: &Environment,
+    tenant: &str,
+    input: &std::path::Path,
+) -> Result<Output> {
+    run_admin(
+        environment,
+        vec![
+            "job".into(),
+            "submit".into(),
+            "--tenant-id".into(),
+            tenant.into(),
+            "--input-file".into(),
+            input.as_os_str().to_owned(),
+        ],
+    )
+    .await
+}
+
+async fn job_show(environment: &Environment, tenant: &str, job: &str) -> Result<Output> {
+    run_admin(
+        environment,
+        ["job", "show", "--tenant-id", tenant, "--job-id", job]
+            .into_iter()
+            .map(OsString::from)
+            .collect(),
+    )
+    .await
+}
+
+async fn job_cancel(
+    environment: &Environment,
+    tenant: &str,
+    job: &str,
+    reason: &str,
+) -> Result<Output> {
+    run_admin(
+        environment,
+        [
+            "job",
+            "cancel",
+            "--tenant-id",
+            tenant,
+            "--job-id",
+            job,
+            "--reason",
+            reason,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+    )
+    .await
+}
+
+fn write_job_input(path: &std::path::Path, job: &str, priority: i32) -> Result<()> {
+    let input = serde_json::json!({
+        "intake_version": 1,
+        "job_id": job,
+        "contract": {"id": CONTRACT_ID, "version": CONTRACT_VERSION},
+        "payload_sha256": "11".repeat(32),
+        "required_profile": "standard",
+        "required_operation": "execute",
+        "priority": priority,
+        "max_attempts": 2
+    });
+    std::fs::write(path, serde_json::to_vec(&input)?).context("write job intake input")
+}
+
+fn admin_text(bytes: Vec<u8>, stream: &str) -> Result<String> {
+    String::from_utf8(bytes)
+        .with_context(|| format!("decode administration {stream}"))
+        .map(|text| text.trim().to_owned())
+}
+
+fn expect_admin_success(output: Output, expected: &str) -> Result<()> {
+    let stdout = admin_text(output.stdout, "stdout")?;
+    if !output.status.success() || stdout != expected {
+        bail!("cp-server administration did not return the expected stable output")
+    }
+    Ok(())
+}
+
+fn expect_admin_failure(output: Output, expected: &str) -> Result<()> {
+    let stderr = admin_text(output.stderr, "stderr")?;
+    if output.status.success() || stderr != expected {
+        bail!("cp-server administration did not return the expected stable failure")
+    }
+    Ok(())
+}
+
+fn expect_admin_json(output: Output) -> Result<serde_json::Value> {
+    if !output.status.success() {
+        bail!("cp-server job query failed")
+    }
+    serde_json::from_str(&admin_text(output.stdout, "stdout")?)
+        .context("decode cp-server job query")
 }
 
 fn terminal_report(

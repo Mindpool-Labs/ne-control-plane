@@ -16,6 +16,15 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_spent_attestation_
 const MIGRATION_0002: &str = include_str!("../migrations/0002_runner_authorization.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_runtime_role_and_runner_updates.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_fleet_registry_lease_control.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_job_intake_lifecycle.sql");
+
+#[test]
+fn migration_inventory_ends_at_job_intake_lifecycle() {
+    assert!(MIGRATION_0005.contains("job_intake_keys"));
+    assert!(MIGRATION_0005.contains("cp_job_management"));
+    assert!(MIGRATION_0005.contains("ACCESS EXCLUSIVE"));
+    assert!(MIGRATION_0005.contains("legacy_migration"));
+}
 
 fn clean_cluster_url() -> String {
     env::var("TEST_ROLE_PREFLIGHT_DATABASE_URL").expect(
@@ -97,6 +106,19 @@ async fn apply_0004_result(pool: &PgPool, schema: &str) -> Result<(), sqlx::Erro
     .await
 }
 
+async fn apply_0005_result(pool: &PgPool, schema: &str) -> Result<(), sqlx::Error> {
+    raw(
+        pool,
+        format!("SET search_path TO \"{schema}\";\n{MIGRATION_0005}"),
+    )
+    .await
+}
+
+async fn create_schema_through_0004(pool: &PgPool, schema: &str) {
+    create_schema_through_0003(pool, schema).await;
+    apply_0004(pool, schema).await;
+}
+
 async fn create_capability_roles(pool: &PgPool) {
     raw(
         pool,
@@ -113,10 +135,365 @@ async fn create_capability_roles(pool: &PgPool) {
 async fn drop_capability_roles(pool: &PgPool) {
     raw(
         pool,
-        "DROP ROLE cp_server_runtime; DROP ROLE cp_control_plane_owner".to_owned(),
+        "DROP ROLE IF EXISTS cp_job_management; DROP ROLE cp_server_runtime; DROP ROLE cp_control_plane_owner"
+            .to_owned(),
     )
     .await
     .expect("remove clean capability roles");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn job_intake_migration_rejects_open_legacy_jobs_without_partial_conversion() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean job-intake migration cluster");
+    create_capability_roles(&pool).await;
+
+    for state in ["ready", "leased"] {
+        let schema = unique_name(&format!("cp_job_intake_open_{state}"));
+        create_schema_through_0004(&pool, &schema).await;
+        raw(
+            &pool,
+            format!(
+                r#"INSERT INTO "{schema}".tenants
+                   (tenant_id, state, created_at, disabled_at)
+                   VALUES ('tenant-a', 'active', 1, NULL);
+                   INSERT INTO "{schema}".jobs
+                   (tenant_id, job_id, contract_id, contract_version, payload_sha256,
+                    required_slots, priority, ready_at, max_attempts, state, closed_at)
+                   VALUES ('tenant-a', 'job-open', 'agent-run', '1',
+                           decode(repeat('11', 32), 'hex'), 1, 0, now(), 3, '{state}', NULL)"#
+            ),
+        )
+        .await
+        .expect("create open legacy job");
+
+        let error = apply_0005_result(&pool, &schema)
+            .await
+            .expect_err("open work must reject migration");
+        assert!(
+            error
+                .to_string()
+                .contains("open legacy jobs block job-intake migration")
+        );
+        let converted_columns: i64 = sqlx::query_scalar(
+            "SELECT count(*)::BIGINT FROM information_schema.columns
+             WHERE table_schema = $1 AND table_name = 'jobs'
+               AND column_name = 'intake_version'",
+        )
+        .bind(&schema)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect rolled-back job schema");
+        assert_eq!(converted_columns, 0);
+        drop_schema(&pool, &schema).await;
+    }
+
+    drop_capability_roles(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn job_intake_migration_preserves_terminal_legacy_jobs_keys_and_exact_role_scope() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean terminal-upgrade cluster");
+    let schema = unique_name("cp_job_intake_terminal");
+    create_capability_roles(&pool).await;
+    create_schema_through_0004(&pool, &schema).await;
+    raw(
+        &pool,
+        format!(
+            r#"INSERT INTO "{schema}".tenants
+               (tenant_id, state, created_at, disabled_at)
+               VALUES ('tenant-a', 'active', 1, NULL);
+               INSERT INTO "{schema}".jobs
+               (tenant_id, job_id, contract_id, contract_version, payload_sha256,
+                required_slots, priority, ready_at, max_attempts, state, closed_at)
+               SELECT 'tenant-a', 'job-' || state, 'agent-run', '1',
+                      decode(repeat('22', 32), 'hex'), 1, 0,
+                      TIMESTAMPTZ '2026-01-01 00:00:00+00', 3, state,
+                      TIMESTAMPTZ '2026-01-02 00:00:00+00'
+               FROM unnest(ARRAY['succeeded', 'failed_terminal', 'dead_letter', 'cancelled']) state"#
+        ),
+    )
+    .await
+    .expect("create terminal legacy jobs");
+
+    apply_0005_result(&pool, &schema)
+        .await
+        .expect("upgrade terminal legacy jobs");
+
+    let preserved: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        r#"SELECT count(*)::BIGINT FROM "{schema}".jobs j
+           JOIN "{schema}".job_intake_keys k USING (tenant_id, job_id)
+           WHERE j.intake_version = 0
+             AND j.state_reason = 'legacy_migration'
+             AND j.state_changed_at = j.closed_at
+             AND j.intake_fingerprint_sha256 IS NULL
+             AND k.intake_version = 0
+             AND k.intake_fingerprint_sha256 IS NULL
+             AND k.retired_at IS NULL"#
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("inspect preserved terminal rows");
+    assert_eq!(preserved, 4);
+
+    raw(
+        &pool,
+        format!("DELETE FROM \"{schema}\".jobs WHERE job_id = 'job-succeeded'"),
+    )
+    .await
+    .expect("retire one migrated job");
+    let retired: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        r#"SELECT retired_at IS NOT NULL FROM "{schema}".job_intake_keys
+           WHERE tenant_id = 'tenant-a' AND job_id = 'job-succeeded'"#
+    )))
+    .fetch_one(&pool)
+    .await
+    .expect("inspect permanent retired key");
+    assert!(retired);
+
+    let unsafe_attributes: bool = sqlx::query_scalar(
+        "SELECT rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole
+                OR rolreplication OR rolbypassrls OR rolinherit
+         FROM pg_catalog.pg_roles WHERE rolname = 'cp_job_management'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect management role attributes");
+    assert!(!unsafe_attributes);
+    let direct_table_rights: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_class c
+         CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) privilege
+         WHERE c.relnamespace = pg_catalog.to_regnamespace($1)
+           AND privilege.grantee = (SELECT oid FROM pg_catalog.pg_roles
+                                    WHERE rolname = 'cp_job_management')",
+    )
+    .bind(&schema)
+    .fetch_one(&pool)
+    .await
+    .expect("inspect management table rights");
+    assert_eq!(direct_table_rights, 0);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_catalog.has_schema_privilege('cp_job_management', $1, 'USAGE')
+                    AND NOT pg_catalog.has_schema_privilege('cp_job_management', $1, 'CREATE')",
+        )
+        .bind(&schema)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect management schema scope")
+    );
+    for signature in [
+        "cp_job_submit_v1(text,text,text,text,bytea,text,text,integer,bigint,integer,bytea)",
+        "cp_job_get_v1(text,text)",
+        "cp_job_attempts_v1(text,text)",
+        "cp_job_cancel_v1(text,text,text)",
+    ] {
+        let safe: bool = sqlx::query_scalar(
+            "SELECT p.proowner = (SELECT oid FROM pg_catalog.pg_roles \
+                                  WHERE rolname = 'cp_control_plane_owner') \
+                    AND p.prosecdef \
+                    AND pg_catalog.pg_get_functiondef(p.oid) \
+                        LIKE '%SET search_path TO ''pg_catalog''%' \
+                    AND pg_catalog.has_function_privilege( \
+                        'cp_job_management', p.oid, 'EXECUTE' \
+                    ) \
+                    AND NOT pg_catalog.has_function_privilege( \
+                        'cp_server_runtime', p.oid, 'EXECUTE' \
+                    ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM pg_catalog.aclexplode( \
+                            COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner)) \
+                        ) privilege WHERE privilege.grantee = 0 \
+                    ) \
+             FROM pg_catalog.pg_proc p \
+             WHERE p.oid = pg_catalog.to_regprocedure( \
+                 pg_catalog.format('%I.%s', $1, $2) \
+             )",
+        )
+        .bind(&schema)
+        .bind(signature)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect job routine ownership and ACL");
+        assert!(safe, "job routine {signature} has its exact safe ACL");
+    }
+    for forbidden in [
+        "cp_fleet_poll(bytea,bytea,jsonb,integer,integer,bigint)",
+        "cp_fleet_maintain(integer,integer,bigint,integer)",
+        "cp_mark_job_intake_retired()",
+    ] {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT pg_catalog.has_function_privilege( \
+                 'cp_job_management', \
+                 pg_catalog.to_regprocedure(pg_catalog.format('%I.%s', $1, $2)), \
+                 'EXECUTE' \
+             )",
+        )
+        .bind(&schema)
+        .bind(forbidden)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect denied management routine");
+        assert!(!allowed, "management role must not execute {forbidden}");
+    }
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
+}
+
+async fn assert_failed_0005_preserves_0004_schema(pool: &PgPool, schema: &str) {
+    let job_intake_columns: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'jobs' AND column_name = 'intake_version'",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect 0005 rollback columns");
+    assert_eq!(
+        job_intake_columns, 0,
+        "failed preflight must roll back 0005"
+    );
+    let job_intake_tables: i64 = sqlx::query_scalar(
+        "SELECT count(*)::BIGINT FROM pg_catalog.pg_class relation_row \
+         WHERE relation_row.relnamespace = pg_catalog.to_regnamespace($1) \
+           AND relation_row.relname = 'job_intake_keys'",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("inspect 0005 rollback tables");
+    assert_eq!(
+        job_intake_tables, 0,
+        "failed preflight must create no 0005 table"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn job_intake_migration_rejects_preprovisioned_management_boundary_violations() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean management-boundary cluster");
+    let database_name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("read target database name");
+
+    for (case, setup, expected_error) in [
+        (
+            "recursive_login_overlap",
+            "CREATE ROLE preflight_login LOGIN; \
+             CREATE ROLE preflight_runtime_bridge NOLOGIN; \
+             CREATE ROLE preflight_management_bridge NOLOGIN; \
+             GRANT cp_server_runtime TO preflight_runtime_bridge; \
+             GRANT preflight_runtime_bridge TO preflight_login; \
+             GRANT cp_job_management TO preflight_management_bridge; \
+             GRANT preflight_management_bridge TO preflight_login"
+                .to_owned(),
+            "cp_job_management overlaps cp_server_runtime for a login role",
+        ),
+        (
+            "target_database_privilege",
+            format!("GRANT TEMPORARY ON DATABASE \"{database_name}\" TO cp_job_management"),
+            "cp_job_management has unsafe direct privilege or ownership",
+        ),
+        (
+            "target_schema_privilege",
+            "GRANT CREATE ON SCHEMA CURRENT_SCHEMA TO cp_job_management".to_owned(),
+            "cp_job_management has unsafe direct privilege or ownership",
+        ),
+        (
+            "target_object_privilege",
+            "GRANT SELECT ON tenants TO cp_job_management".to_owned(),
+            "cp_job_management has unsafe direct privilege or ownership",
+        ),
+        (
+            "target_default_acl",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA CURRENT_SCHEMA \
+             GRANT SELECT ON TABLES TO cp_job_management"
+                .to_owned(),
+            "cp_job_management has unsafe direct privilege or ownership",
+        ),
+    ] {
+        let schema = unique_name(&format!("cp_job_management_{case}"));
+        create_capability_roles(&pool).await;
+        create_schema_through_0004(&pool, &schema).await;
+        let setup = setup.replace("CURRENT_SCHEMA", &format!("\"{schema}\""));
+        raw(
+            &pool,
+            format!(
+                "CREATE ROLE cp_job_management NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
+                 NOINHERIT NOREPLICATION NOBYPASSRLS; \
+                 SET search_path TO \"{schema}\"; {setup}"
+            ),
+        )
+        .await
+        .expect("inject unsafe pre-provisioned management authority");
+
+        let error = apply_0005_result(&pool, &schema)
+            .await
+            .expect_err("unsafe management authority must reject 0005");
+        assert!(
+            error.to_string().contains(expected_error),
+            "{case} returned an unexpected migration error: {error}"
+        );
+        assert_failed_0005_preserves_0004_schema(&pool, &schema).await;
+
+        raw(
+            &pool,
+            "DROP ROLE IF EXISTS preflight_login; \
+             DROP ROLE IF EXISTS preflight_runtime_bridge; \
+             DROP ROLE IF EXISTS preflight_management_bridge; \
+             DROP OWNED BY cp_job_management; \
+             DROP ROLE cp_job_management"
+                .to_owned(),
+        )
+        .await
+        .expect("remove unsafe management authority");
+        drop_schema(&pool, &schema).await;
+        drop_capability_roles(&pool).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_ROLE_PREFLIGHT_DATABASE_URL for a clean disposable PostgreSQL cluster"]
+async fn job_intake_migration_accepts_safe_preprovisioned_management_role() {
+    let pool = PgPool::connect(&clean_cluster_url())
+        .await
+        .expect("connect clean safe-management cluster");
+    let schema = unique_name("cp_job_management_safe");
+    create_capability_roles(&pool).await;
+    raw(
+        &pool,
+        "CREATE ROLE cp_job_management NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
+         NOINHERIT NOREPLICATION NOBYPASSRLS"
+            .to_owned(),
+    )
+    .await
+    .expect("pre-provision safe management role");
+    create_schema_through_0004(&pool, &schema).await;
+
+    apply_0005_result(&pool, &schema)
+        .await
+        .expect("safe pre-provisioned management role must migrate");
+    let safe: bool = sqlx::query_scalar(
+        "SELECT NOT (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole \
+                    OR rolreplication OR rolbypassrls OR rolinherit) \
+         FROM pg_catalog.pg_roles WHERE rolname = 'cp_job_management'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("inspect preserved safe management attributes");
+    assert!(safe);
+
+    drop_schema(&pool, &schema).await;
+    drop_capability_roles(&pool).await;
 }
 
 async fn drop_schema(pool: &PgPool, schema: &str) {

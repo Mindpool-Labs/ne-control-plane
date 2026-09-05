@@ -21,6 +21,8 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
+use cp_postgres::PostgresJobStore;
+use cp_runner_svc::job::{JobEnvelopeV1, JobService, OperatorContext, SubmitJobOutcome, TenantId};
 use rcgen::ExtendedKeyUsagePurpose;
 use reqwest::{Certificate as ReqwestCertificate, Client, Identity};
 use serde::Serialize;
@@ -45,6 +47,7 @@ use ne_protocol::fleet::{
     FleetUuid, JobContract, LeaseHeader, LeaseRelease, RunnerCapacity, TerminalOutcome,
     TerminalReport,
 };
+use ne_protocol::profile::{ExecutionProfile, WorkspaceOperation};
 
 const RELEASE_RUNNERS: usize = 1_000;
 const RELEASE_INTERVAL_MS: u64 = 10_000;
@@ -75,6 +78,35 @@ fn load_wrapper_parses_only_allowlisted_final_summaries() {
         .expect("read load wrapper");
     assert!(script.contains("^FLEET_LOAD_FAILED [-A-Za-z0-9_=,. ]+$"));
     assert!(!script.contains("cat \"$load_log\""));
+}
+
+#[test]
+fn load_wrapper_preflights_release_descriptor_limits_before_integration() {
+    let script = std::fs::read_to_string(repository_root().join("scripts/test-fleet-load.sh"))
+        .expect("read load wrapper");
+    let release_guard = script
+        .find("if [ \"${FLEET_LOAD_PROFILE:-release}\" = \"release\" ]; then")
+        .expect("release-only descriptor preflight");
+    let integration = script
+        .find("CP_TEST_FLEET_LOAD=1")
+        .expect("integration invocation");
+    assert!(
+        release_guard < integration,
+        "descriptor preflight must run before integration"
+    );
+    for required in [
+        "ulimit -Hn",
+        "unlimited",
+        "ulimit -Sn 4096",
+        "ulimit -Sn",
+        "release fleet load requires a hard open-file limit of unlimited or at least 4096",
+        "release fleet load requires a soft open-file limit of at least 4096 after raising it",
+    ] {
+        assert!(
+            script.contains(required),
+            "missing descriptor guard: {required}"
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1145,8 +1177,8 @@ fn poll_request(
             allocated_cpu_millicores: 0,
             allocated_memory_bytes: 0,
             warm_pool_reserved_slots: 0,
-            profiles: Vec::new(),
-            operations: Vec::new(),
+            profiles: vec![ExecutionProfile::Standard],
+            operations: vec![WorkspaceOperation::Execute],
         },
         supported_contracts: if runner.accepts_work {
             vec![JobContract::new("ne.test.lease-header", "v1").expect("contract")]
@@ -1770,19 +1802,38 @@ async fn seed(
             leases: VecDeque::new(),
         })));
     }
+    transaction.commit().await?;
+
+    // Intake is setup, not a measured load lane. Use the API-neutral service
+    // in-process so CLI startup cost does not distort dispatch measurements.
+    let service = JobService::new(Arc::new(PostgresJobStore::new(pool.clone())));
     for (tenant, prefix, count) in [
         (tenant_a, "a", profile.jobs / 2),
         (tenant_b, "b", profile.jobs - profile.jobs / 2),
     ] {
-        let sql = "INSERT INTO jobs (tenant_id, job_id, contract_id, contract_version, payload_sha256, required_slots, priority, ready_at, max_attempts, state, closed_at) SELECT $1, 'fleet-load-job-' || $2 || '-' || lpad(value::text, 5, '0'), 'ne.test.lease-header', 'v1', decode(repeat('11', 32), 'hex'), 1, 0, clock_timestamp(), 16, 'ready', NULL FROM generate_series(0, $3 - 1) value";
-        sqlx::query(sql)
-            .bind(tenant)
-            .bind(prefix)
-            .bind(i64::try_from(count)?)
-            .execute(&mut *transaction)
-            .await?;
+        let context = OperatorContext::database_session(TenantId::try_from(tenant.to_owned())?);
+        for index in 0..count {
+            let outcome = service
+                .submit(
+                    &context,
+                    JobEnvelopeV1 {
+                        intake_version: 1,
+                        job_id: format!("fleet-load-job-{prefix}-{index:05}"),
+                        contract: JobContract::new("ne.test.lease-header", "v1")?,
+                        payload_sha256: "11".repeat(32),
+                        required_profile: ExecutionProfile::Standard,
+                        required_operation: WorkspaceOperation::Execute,
+                        priority: 0,
+                        not_before: None,
+                        max_attempts: 16,
+                    },
+                )
+                .await?;
+            if !matches!(outcome, SubmitJobOutcome::Created(_)) {
+                bail!("load job fixture was not newly created")
+            }
+        }
     }
-    transaction.commit().await?;
     Ok(runners)
 }
 

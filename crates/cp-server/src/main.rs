@@ -37,7 +37,8 @@ impl CommandNameExt for Cli {
             | Command::Runner(_)
             | Command::Certificate(_)
             | Command::Binding(_)
-            | Command::Grant(_) => CommandName::Admin,
+            | Command::Grant(_)
+            | Command::Job(_) => CommandName::Admin,
         }
     }
 }

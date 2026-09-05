@@ -15,6 +15,7 @@ cp-attestation = { path = "../cp-attestation" }
 cp-kms = { path = "../cp-kms" }
 cp-postgres = { path = "../cp-postgres" }
 cp-runner-svc = { path = "../cp-runner-svc" }
+ne-protocol = { workspace = true }
 
 axum = { workspace = true }
 tokio = { workspace = true }
@@ -35,6 +36,7 @@ tower = { workspace = true }
 sqlx = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
+chrono = { workspace = true }
 
 [lints]
 workspace = true
@@ -49,6 +51,5 @@ tempfile = { workspace = true }
 ed25519-dalek = { workspace = true }
 ne-attestation = { workspace = true }
 ne-seal = { workspace = true, default-features = false, features = ["orchestration"] }
-ne-protocol = { workspace = true }
 p384 = "0.13"
 rsa = "0.9"
