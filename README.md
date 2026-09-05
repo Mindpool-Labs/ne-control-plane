@@ -1,235 +1,220 @@
 # NeuronEdge Enclave Control Plane
 
-This private BSL-1.1 repository contains the verified pre-GA runner-enrollment,
-key-release, and fleet-dispatch slices. It is not a full control-plane GA
-product or a public distribution.
+This control plane implements runner enrollment, key release, fleet dispatch,
+and tenant-scoped local job lifecycle management. It exposes no management HTTP
+API. Local administrative commands use a separate administrative database URL;
+the serving process does not run migrations.
 
-## Implemented slice
+## Scope and boundaries
 
-The current key-release service has these production-shaped controls:
+- Runner enrollment maps a runner certificate to an active tenant and runner
+  record. Fleet polling uses the enrolled identity, current session,
+  compatibility data, and available capacity.
+- Key release uses mTLS, durable authorization records, immutable snapshot
+  bindings, restore grants, and PostgreSQL nonce replay protection.
+- Fleet dispatch is pull-based through `POST /v1/fleet/poll`. It leases ready,
+  compatible version-one jobs for the certificate-derived tenant.
+- Local `job` commands submit, query, and cancel durable jobs. Job intake
+  retains scheduling metadata and a payload digest only; it does not store,
+  transport, or execute payload bytes.
 
-- Native runner mTLS and verified enrollment. The API accepts a runner only
-  when its client certificate chains to the configured runner CA and its exact
-  leaf fingerprint maps to an active enrolled identity and policy binding.
-- PostgreSQL replay protection. An attestation nonce is claimed atomically and
-  remains spent until its expiry.
-- Immutable snapshot bindings and same-runner restore grants. Wrap and release
-  require the tenant, runner, workspace, snapshot, and policy records to match.
-- Ordered lifecycle revocation. Tenant, runner, certificate, policy binding,
-  and grant changes take effect before a subsequent key release can proceed.
-- An external KMS reference proof. The service uses HTTPS OpenBao Transit to
-  wrap and unwrap data-encryption keys with the authenticated snapshot binding.
-  OpenBao is the verified reference, not a required product dependency.
-- A durable fleet registry and pull-based dispatcher. Active mTLS runners report
-  versioned capacity, contracts, profiles, and operations through
-  `POST /v1/fleet/poll`. PostgreSQL assigns only compatible, ready work within
-  the runner's free one-slot capacity and preserves one current lease per job.
-- Tenant-scoped local job management. An approved database operator can submit
-  strict version-one scheduling envelopes, show the job and ordered attempt
-  history, and cancel ready work without direct SQL.
+The API exposes `POST /v1/fleet/poll`, `POST /v2/seal/wrap-dek`, and
+`POST /v2/seal/release-dek`. It does not expose `/v1/fleet/jobs`, a management
+job route, or a v1 key-release route.
 
-The service has no management HTTP API or UI, operator identity system or RBAC,
-signed audit ingestion, policy authoring, evidence export, or high availability.
-These functions are explicitly absent from this pre-GA slice. Job intake stores
-and dispatches a scheduling envelope and payload digest; it does not store,
-deliver, or execute the payload.
+## Maturity and security scope
 
-The mTLS certificate maps to an enrolled verified identity. It does not prove
-that the TLS private key is physically inside a TEE, prevent a deliberate relay
-by that enrolled identity, or attest the complete guest-code image.
+This source is pre-release and has no released version. Controls not present in
+this source include operator identity and RBAC, a management API or UI, signed
+audit ingestion and signature validation, Merkle-chain continuity, policy
+authoring and lifecycle, evidence or WORM export, and high availability,
+backup, restore, and production-deployment artifacts. See
+[SECURITY.md](SECURITY.md) for the security policy and reporting guidance.
 
 ## Licensing
 
-| | Runtime | Control plane (this repo) |
-|---|---|---|
-| License | Apache-2.0 | Business Source License 1.1 |
-| Change License | — | Apache-2.0 |
-| Change Date | — | `2030-08-11`, or four years after first public distribution of a version, whichever comes first for that version |
-| Repository | `Mindpool-Labs/ne-enclave` (public) | this repo |
+The control plane is licensed under BSL-1.1. The companion runtime source is
+Apache-2.0 at [Mindpool-Labs/ne-enclave](https://github.com/Mindpool-Labs/ne-enclave).
+The control plane consumes runtime protocol and attestation dependencies; the
+runtime implementation is maintained in that source. See [LICENSE](LICENSE)
+and [NOTICE](NOTICE) for license terms and notices.
 
-BSL-1.1 permits production use, including commercial use, by anyone. The
-Additional Use Grant restricts offering the Licensed Work, or a derivative, to
-third parties as a hosted or managed service when that service gives them the
-substantial functionality of the Licensed Work. Competition is not a condition.
-The grant permits operating it as the control plane for infrastructure you own
-or operate, including on behalf of your customers and as a component of your
-own product, when the Licensed Work is not itself the offered product. See
-`LICENSE` for the governing terms.
+## Build
 
-**Change Date stamping.** The `Change Date` and change-license parameters in
-`LICENSE` govern each distributed version. Cargo manifests use `BUSL-1.1`, the
-SPDX identifier for Business Source License 1.1.
+The repository pins Rust in [rust-toolchain.toml](rust-toolchain.toml). Build
+with that toolchain:
 
-**License boundary.** Dependencies flow Apache → BSL only, never the reverse.
-See `NOTICE`.
+```sh
+rustup toolchain install 1.95.0 --profile minimal --component rustfmt,clippy
+cargo +1.95.0 build --locked --release --package cp-server
+```
 
-## Run the service
+The repository also provides a pinned Docker build:
 
-Use `migrate` before `serve`. The migration command applies the embedded
-PostgreSQL migrations and verifies the schema. The serving command never runs
-migrations; it refuses to start when the schema is not current.
+```sh
+docker build -t cp-server:local .
+```
 
-The service reads secret material from files. A deployment can mount files at
-these paths:
+## Database setup and migrations
 
-| Purpose | Example path |
-| --- | --- |
-| Serving PostgreSQL URL | `/run/secrets/database-url` |
-| Migration and lifecycle PostgreSQL URL | `/run/secrets/admin-database-url` |
-| Transit token | `/run/secrets/transit-token` |
-| Transit CA bundle | `/run/secrets/transit-ca.pem` |
-| API server certificate | `/run/secrets/server-cert.pem` |
-| API server private key | `/run/secrets/server-key.pem` |
-| Runner CA bundle | `/run/secrets/runner-ca.pem` |
+Provision the application database, login principals, and a dedicated schema
+before running `migrate`. The migration and runtime URLs must select the same
+database and schema. The runtime login has no migration capability. The fixed
+capability-role names are cluster-global. Give each database/schema deployment
+its own fixed role set in a collision-safe cluster boundary.
 
-Bootstrap three capability roles once: `cp_server_runtime` is a NOLOGIN,
-non-superuser serving role; `cp_control_plane_owner` is a separate NOLOGIN
-function owner; and `cp_job_management` is a NOLOGIN job-management role. The
-migrator is a member of the owner and job-management roles. Create a separate
-LOGIN role that is a member of `cp_server_runtime` for `serve`. Do not use the
-serving login for migrations or lifecycle administration. Mount URL and token
-files read-only, with mode `0400` or stricter, and rotate each login/token by
-atomically replacing its mounted file.
-The migration login must control the application schema and be a member of
-`cp_control_plane_owner`; it does not need `CREATEROLE` after the two
-capability roles are pre-provisioned.
-
-Use these exact capability-role attributes. The migration rejects a
-pre-existing capability role with a privileged parent, target-database direct
-privilege, or target-schema object ownership instead of changing it.
+The following SQL uses example identifiers, not credentials. It creates
+passwordless login principals and the fixed capability roles. Attach login
+authentication out of band through SCRAM, a client certificate, or provider
+IAM. The serving login is unprivileged and belongs only to
+`cp_server_runtime`. The migration/admin login is a non-superuser application
+administrator with only `cp_control_plane_owner` and `cp_job_management`
+memberships; it owns the selected schema and can assume
+`cp_control_plane_owner` for migration work. Use one application schema for
+this fixed role set.
 
 ```sql
+CREATE ROLE serving_login LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS;
+CREATE ROLE migration_login LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS;
+
 CREATE ROLE cp_server_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
   NOINHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE cp_control_plane_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
   NOINHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE cp_job_management NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
   NOINHERIT NOREPLICATION NOBYPASSRLS;
+
+CREATE SCHEMA app_schema AUTHORIZATION migration_login;
+REVOKE CREATE ON SCHEMA app_schema FROM PUBLIC;
+
 GRANT cp_control_plane_owner TO migration_login;
 GRANT cp_job_management TO migration_login;
 GRANT cp_server_runtime TO serving_login;
-REVOKE CREATE ON SCHEMA app_schema FROM PUBLIC;
 ```
 
-`cp_job_management` can execute only the security-definer routines for job
-submit, query, attempt query, and ready-job cancellation. It has no direct table
-rights, and `cp_server_runtime` does not receive this capability. This role
-limits the normal CLI path. It does not make the existing administrative
-credential least-privileged because that credential can also assume
-`cp_control_plane_owner`. A future management API needs a separate restricted
-login that cannot assume the owner role.
+Treat the login attributes and membership set as deployment controls; migration
+does not validate login attributes. `migration_login` uses `NOINHERIT`, so
+owner-capable work uses its documented membership and an explicit `SET ROLE`
+when needed. Do not grant either login unrelated roles.
 
-Before migration, verify that `PUBLIC` has no `CREATE` privilege on the
-application schema. The migration rejects that state rather than changing it:
+The three capability roles have separate duties:
 
-```sql
-SELECT NOT EXISTS (
-  SELECT 1
-  FROM pg_namespace AS n
-  CROSS JOIN LATERAL aclexplode(n.nspacl) AS acl
-  WHERE n.nspname = 'app_schema'
-    AND acl.grantee = 0
-    AND acl.privilege_type = 'CREATE'
-);
+| Role | Capability |
+| --- | --- |
+| `cp_server_runtime` | Executes serving routines; it has no job-management capability. |
+| `cp_control_plane_owner` | Owns constrained database functions and fleet tables. |
+| `cp_job_management` | Executes tenant-scoped job submit, query, attempt-query, and ready-job cancellation routines; it has no direct job-table rights. |
+
+Store each URL and Transit token in a read-only file with the least readable
+permissions. A secret manager or a mounted secret file is suitable. These
+samples contain placeholders only; replace the identifiers for the deployment
+without placing credentials in the command line:
+
+```text
+postgresql://migration_login@db.example.invalid/control_plane?options%5Bsearch_path%5D=app_schema
+postgresql://serving_login@db.example.invalid/control_plane?options%5Bsearch_path%5D=app_schema
 ```
 
-Capability-role grants are cluster-global and accumulate for each application
-schema that uses these fixed role names. Deploy one production application
-schema per database/role pair until deployment-specific capability-role names
-are available. Each constrained snapshot-recording function remains static and
-schema-qualified to its own creation schema.
-
-Run migrations with the administrative URL file:
+Run migrations with the administrative URL file, then start the service with
+the runtime URL file:
 
 ```sh
-cp-server migrate --admin-database-url-file /run/secrets/admin-database-url
-```
+cp-server migrate --admin-database-url-file /path/to/admin-url-file
 
-Start the mTLS API and the separate probe listener with the same mounted files:
-
-```sh
 cp-server serve \
-  --database-url-file /run/secrets/database-url \
-  --transit-token-file /run/secrets/transit-token \
-  --transit-ca-cert-file /run/secrets/transit-ca.pem \
-  --transit-url https://openbao.example.internal \
+  --database-url-file /path/to/runtime-url-file \
+  --transit-token-file /path/to/transit-token-file \
+  --transit-url https://kms.example.invalid \
   --transit-mount transit \
-  --transit-key ne-snapshot-kek \
-  --tls-cert-file /run/secrets/server-cert.pem \
-  --tls-key-file /run/secrets/server-key.pem \
-  --runner-ca-file /run/secrets/runner-ca.pem \
+  --transit-key control-plane-kek \
+  --tls-cert-file /path/to/server-cert-file \
+  --tls-key-file /path/to/server-key-file \
+  --runner-ca-file /path/to/runner-ca-file \
   --confirm-no-v1-control-plane-seals
 ```
 
-The mTLS API listener defaults to `0.0.0.0:8443`. The plaintext probe listener
-is separate and defaults to `127.0.0.1:8081`. `GET /healthz` checks only that
-the process is alive. `GET /readyz` reports the cached aggregate PostgreSQL and
-Transit readiness state; a probe request does not call either dependency.
+Production requires an HTTPS Transit-compatible KMS endpoint. OpenBao Transit
+is the tested reference implementation. Development mode is loopback-only for
+both API and probe listeners; production defaults are an mTLS API listener on
+`0.0.0.0:8443` and a plaintext probe listener on `127.0.0.1:8081`.
 
-Use a least-privilege Transit token policy. It needs only `update` permission
-on `transit/encrypt/ne-snapshot-kek` and `transit/decrypt/ne-snapshot-kek`. Do
-not grant key administration, listing, or broad Transit access.
+Grant the service Transit token only `update` on the exact encrypt and decrypt
+paths for the configured key. This policy shape matches the tested policy;
+`<transit-key>` must match `--transit-key`:
 
-### Upgrade from v1 control-plane seals
+```hcl
+path "transit/encrypt/<transit-key>" {
+  capabilities = ["update"]
+}
 
-Production serves only v2 key-release endpoints. The required
-`--confirm-no-v1-control-plane-seals` flag records that the operator has
-completed the v1 cutover. Before the upgrade, use the old build with each
-snapshot's original policy and runtime context to restore every v1
-control-plane seal. Reseal the recovered snapshot with v2 and verify recovery
-through the v2 client. Start the new build with the confirmation flag only
-after every required v1 snapshot has completed this procedure. The service
-does not automatically unwrap or migrate a v1 seal.
-
-## API and lifecycle administration
-
-Production exposes `POST /v1/fleet/poll`, `POST /v2/seal/wrap-dek`, and
-`POST /v2/seal/release-dek`. It exposes no management job endpoint and no v1
-key-release route. In particular, `/v1/fleet/jobs` is absent. The explicit
-development migration mode uses an ephemeral development authorizer and a
-loopback-only listener; it is not a production fallback.
-
-The local, non-listening administrative commands manage the durable
-authorization records:
-
-- `tenant create` and `tenant disable`
-- `runner enroll`, `runner suspend`, `runner activate`, and `runner revoke`
-- `runner attestation bind` for a freshly verified replacement identity
-- `certificate rotate` and `certificate revoke`
-- `binding revoke`
-- `grant create` and `grant revoke`
-- `job submit`, `job show`, and `job cancel`
-
-Enrollment validates the configured runner CA chain, stores an exact leaf
-certificate fingerprint, parses strict policy and evidence inputs, checks an
-exact nonce, and verifies the runner identity before one atomic database write.
-It does not persist the PEM input, evidence, nonce, bearer token, or a private
-key. Lifecycle commands report a stable affected identifier and final state;
-they do not print secret material or a complete certificate fingerprint.
-Use `--admin-database-url-file /run/secrets/admin-database-url` for every
-lifecycle command. The serving command accepts only `--database-url-file`.
-
-The job commands are local and non-listening:
-
-```sh
-cp-server job submit \
-  --admin-database-url-file /run/secrets/admin-database-url \
-  --tenant-id tenant-a \
-  --input-file job.json
-
-cp-server job show \
-  --admin-database-url-file /run/secrets/admin-database-url \
-  --tenant-id tenant-a \
-  --job-id job-2026-0001
-
-cp-server job cancel \
-  --admin-database-url-file /run/secrets/admin-database-url \
-  --tenant-id tenant-a \
-  --job-id job-2026-0001 \
-  --reason "operator request"
+path "transit/decrypt/<transit-key>" {
+  capabilities = ["update"]
+}
 ```
 
-`job submit` accepts strict JSON with no duplicate or unknown keys:
+Before a production v1 cutover, restore required v1 snapshots, reseal them
+into v2, and verify recovery. Only then pass
+`--confirm-no-v1-control-plane-seals`. Production serves the v2 seal routes
+only.
+
+## Probe listener
+
+The probe listener is plaintext and unauthenticated. Keep it loopback-only
+unless a separate network control protects it. Its handlers use cached process
+state and do not make dependency calls per request.
+
+| Path | Meaning |
+| --- | --- |
+| `/healthz` | Process liveness; returns `200` with `alive`. |
+| `/livez` | Alias of `/healthz`. |
+| `/readyz` | Key-release readiness: PostgreSQL, attestation composition, and Transit must be ready. |
+| `/readyz/fleet` | Fleet readiness: PostgreSQL, listener TLS, and fleet schema must be ready; Transit is not required. |
+| `/readyz/key-release` | Alias of `/readyz`. |
+| `/metrics` | Process-local fleet metrics in Prometheus text format. |
+
+## Production fleet settings
+
+Production fleet timing and retention settings are read from the environment
+only when all four values are set. When none are set, the defaults apply. The
+lease duration must be at least three poll intervals. Use `cp-server serve
+--help` for other server limits.
+
+| Setting | Default | Allowed range |
+| --- | ---: | --- |
+| `NE_CP_FLEET_POLL_INTERVAL_MS` | `10000` ms | `5000`–`60000` ms |
+| `NE_CP_FLEET_LEASE_DURATION_MS` | `30000` ms | `15000`–`300000` ms |
+| `NE_CP_FLEET_RECEIPT_RETENTION_SECONDS` | `900` s | `900`–`3600` s |
+| `NE_CP_FLEET_ATTEMPT_RETENTION_SECONDS` | `604800` s | `86400`–`2592000` s |
+
+## Local lifecycle administration
+
+Administrative commands do not open a listener. They require
+`--admin-database-url-file` and operate within the selected application schema.
+
+```sh
+cp-server runner drain \
+  --admin-database-url-file /path/to/admin-url-file \
+  --tenant-id tenant-a \
+  --runner-id runner-a
+```
+
+`runner drain` stops new fleet work for an active runner while allowing its
+current work to drain.
+
+Job commands are also local:
+
+```sh
+cp-server job submit --admin-database-url-file /path/to/admin-url-file \
+  --tenant-id tenant-a --input-file job.json
+cp-server job show --admin-database-url-file /path/to/admin-url-file \
+  --tenant-id tenant-a --job-id job-2026-0001
+cp-server job cancel --admin-database-url-file /path/to/admin-url-file \
+  --tenant-id tenant-a --job-id job-2026-0001 --reason "operator request"
+```
+
+A minimal valid `job.json` is:
 
 ```json
 {
@@ -245,79 +230,35 @@ cp-server job cancel \
 }
 ```
 
-The tenant and job ID form the durable key. An exact repeat is a replay and
-does not create new work. A changed repeat is a conflict. The ID stays reserved
-after retained job history is removed and cannot be reused. Submission requires
-an active tenant. Query and cancellation remain tenant-scoped. Only a `ready`
-job can be cancelled; a leased job cannot be cancelled in this slice. `job
-show` returns the current state and the retained attempts in generation order.
-Lifecycle state covers `ready`, `leased`, `succeeded`, `failed_terminal`,
-`dead_letter`, and `cancelled`, with reasons for release, lease expiry,
-retryable failure, terminal failure, and attempt exhaustion.
+The job document is versioned, tenant and job scoped, and idempotent. Only a
+ready job can be cancelled; leased work remains leased. Job and retained
+attempt state remain queryable. See [Job intake lifecycle](docs/job-intake-lifecycle.md)
+for the intake contract, lifecycle rules, and dispatch constraints.
 
-Submission and cancellation record the authenticated database session as
-`db:<session_user>`. This is operational attribution. It is not a user identity,
-a signed audit event, or tamper-evident evidence. Shared database logins produce
-shared attribution.
-
-Release verifies the mTLS principal, evidence, durable authorization, immutable
-snapshot binding, and restore grant before it claims the nonce or calls the
-KMS. An authentication, evidence, authorization, binding, grant, or replay
-denial at that stage does not spend a nonce and does not unwrap a key. After a
-successful claim, the nonce is spent before KMS unwrap. An unwrap error or
-KMS-side authentication failure also leaves that nonce spent, so a retry needs
-fresh evidence and a fresh nonce.
-
-## Image and checks
-
-The production image contains `cp-server`, CA certificates, and its required
-runtime libraries. It runs as numeric user `65532:65532`. It contains no
-OpenBao, Vault, PostgreSQL, source tree, service configuration, or secret
-files.
-
-Run the live local proof with:
+Discover the complete command surface with the built-in help:
 
 ```sh
-sh scripts/test-integration.sh
+cp-server --help
+cp-server migrate --help
+cp-server serve --help
+cp-server tenant --help
+cp-server runner --help
+cp-server certificate --help
+cp-server binding --help
+cp-server grant --help
+cp-server job --help
 ```
 
-The fleet load wrapper is separate and opt-in. It never runs from the normal
-integration command:
+## Local validation
+
+The integration script requires Docker Compose, OpenSSL, curl, Perl, and the
+pinned Rust toolchain. Run the repository checks from a clean checkout:
 
 ```sh
+sh scripts/check-public-boundary.sh
+sh scripts/test-integration.sh
 RUN_FLEET_LOAD=1 FLEET_LOAD_PROFILE=smoke sh scripts/test-fleet-load.sh
 ```
 
-The `smoke` profile proves the two-process mTLS and PostgreSQL plumbing only.
-Its output is explicitly not release load evidence. The release profile is
-reserved for a separately authorized 75-minute measured run:
-
-```sh
-RUN_FLEET_LOAD=1 FLEET_LOAD_PROFILE=release sh scripts/test-fleet-load.sh
-```
-
-Each opt-in run writes a bounded, redacted JSON report only in its protected
-temporary test directory. The wrapper verifies it and cleanup removes it with
-the temporary credentials, containers, network, volumes, and image.
-
-The script creates short-lived PostgreSQL 17 and OpenBao credentials, masks them
-in GitHub Actions, and removes its scoped containers and temporary files when
-it exits. It proves the v2 mTLS path, restart durability, denied release after
-revocation on a retained TLS connection, KMS and PostgreSQL outage atomicity,
-one immutable binding winner under a controlled race, and a real fleet mTLS
-and PostgreSQL lifecycle test. The fleet proof submits through the local CLI,
-uses two mTLS runners, verifies tenant isolation and safe replay, exercises
-release and reassignment after restart, completes work, cancels separate ready
-work, and checks the durable single-current-lease invariant. This is local,
-production-shaped evidence, not a full control-plane GA or a production
-deployment validation.
-
-## Related repositories
-
-| Repository | Contents | Visibility |
-|---|---|---|
-| `Mindpool-Labs/ne-enclave` | Apache-2.0 runtime — sole source of truth for runtime code | public |
-| `neuronedge.ai` | Product website and private company documentation | private |
-| this repo | BSL-1.1 control plane | private (pre-release) |
-
-Never edit runtime code here. Never re-vendor a copy of it.
+The smoke profile exercises local fleet plumbing. It is optional and separate
+from the standard integration script.
