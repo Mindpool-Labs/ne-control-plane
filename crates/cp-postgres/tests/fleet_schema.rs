@@ -72,6 +72,7 @@ async fn migrated_pool() -> (PgPool, String) {
     let schema = unique_schema();
     let connection_schema = schema.clone();
     let pool = PgPoolOptions::new()
+        .max_connections(1)
         .after_connect(move |connection, _| {
             let connection_schema = connection_schema.clone();
             Box::pin(async move {
@@ -283,15 +284,14 @@ async fn create_report_failure_fixture(pool: &PgPool, schema: &str) {
     .expect("create owner-only terminal-report failure fixture");
 }
 
-async fn durable_poll_state(pool: &PgPool, schema: &str) -> String {
-    let mut connection = pool
-        .acquire()
+async fn durable_poll_state(_pool: &PgPool, schema: &str) -> String {
+    let mut connection = PgConnection::connect(&test_database_url())
         .await
         .expect("acquire durable-state connection");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "RESET ROLE; SET search_path TO \"{schema}\""
     )))
-    .execute(&mut *connection)
+    .execute(&mut connection)
     .await
     .expect("set isolated durable-state connection context");
     let state = sqlx::query_scalar(
@@ -304,13 +304,13 @@ async fn durable_poll_state(pool: &PgPool, schema: &str) -> String {
              'capacity', COALESCE((SELECT jsonb_agg(jsonb_build_object('runner_id', runner_id, 'session_id', session_id, 'revision', revision, 'accepted_at', accepted_at, 'profiles', profiles, 'operations', operations) ORDER BY runner_id) FROM runner_capacity_current), '[]'::jsonb) \
          )::TEXT",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(&mut connection)
     .await
     .expect("snapshot durable poll state");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "RESET ROLE; SET search_path TO \"{schema}\""
     )))
-    .execute(&mut *connection)
+    .execute(&mut connection)
     .await
     .expect("reset durable-state connection context");
     state
@@ -990,7 +990,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut first_waiting = false;
-    for _ in 0..150 {
+    for _ in 0..100 {
         first_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -1001,7 +1001,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if first_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(
         first_waiting,
@@ -1030,7 +1030,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut second_waiting = false;
-    for _ in 0..150 {
+    for _ in 0..100 {
         second_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -1041,7 +1041,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if second_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(
         second_waiting,
@@ -3051,6 +3051,7 @@ async fn takeover_eligibility_helper_proves_exact_server_side_boundaries() {
         .expect("reset owner role after internal boundary helper");
     assert!(!before_boundary, "4.999 seconds must remain rate limited");
     assert!(at_boundary, "exactly 5.000 seconds must permit takeover");
+    drop(connection);
     drop_schema(&pool, &schema).await;
 }
 
