@@ -983,6 +983,16 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         .await
         .expect("read second poll backend id");
 
+    let mut cancellation = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect management cancellation caller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
+    )))
+    .execute(&mut cancellation)
+    .await
+    .expect("set management role for future-job cancellation");
+
     let first_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
             .fetch_one(&mut first_connection)
@@ -1048,15 +1058,6 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         "second poll must lock the next ready prefix before assignment blocks"
     );
 
-    let mut cancellation = PgConnection::connect(&test_database_url())
-        .await
-        .expect("connect management cancellation caller");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
-    )))
-    .execute(&mut cancellation)
-    .await
-    .expect("set management role for future-job cancellation");
     let cancellation_result = tokio::time::timeout(
         Duration::from_millis(100),
         sqlx::query_scalar::<_, String>(
@@ -2416,6 +2417,16 @@ async fn same_tenant_runners_skip_locked_candidates_without_duplicate_leases() {
             "'configured_workspace_ceiling',1",
             "'configured_workspace_ceiling',16",
         );
+    let mut cancellation = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect management cancellation caller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
+    )))
+    .execute(&mut cancellation)
+    .await
+    .expect("set management role for future-job cancellation");
+
     let first_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
             .fetch_one(&mut first_connection)
@@ -3177,6 +3188,7 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
             ),
         ]
     );
+    drop(connection);
     let old_closed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT closed_at IS NOT NULL FROM \"{schema}\".runner_sessions WHERE session_id = $1::uuid"
     )))
