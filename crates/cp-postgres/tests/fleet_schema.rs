@@ -72,7 +72,6 @@ async fn migrated_pool() -> (PgPool, String) {
     let schema = unique_schema();
     let connection_schema = schema.clone();
     let pool = PgPoolOptions::new()
-        .max_connections(1)
         .after_connect(move |connection, _| {
             let connection_schema = connection_schema.clone();
             Box::pin(async move {
@@ -4002,17 +4001,22 @@ async fn exact_retry_is_obsolete_if_any_stored_lease_is_stale() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
+    let mut replay_conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut *replay_conn)
     .await
     .unwrap();
     let missing: String = sqlx::query_scalar(sqlx::AssertSqlSafe(replay_poll_sql))
-        .fetch_one(&pool)
+        .fetch_one(&mut *replay_conn)
         .await
         .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *replay_conn)
+        .await
+        .unwrap();
+    drop(replay_conn);
     assert!(missing.contains("receipt_obsolete"));
     let missing_after: String =
         sqlx::query_scalar("SELECT result_core::TEXT FROM runner_poll_receipts")
