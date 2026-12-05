@@ -1872,6 +1872,7 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
     .await
     .unwrap();
 
+    let mut conn = pool.acquire().await.unwrap();
     for call in [
         "SELECT cp_fleet_maintain(NULL::INTEGER,1,600,1)::text",
         "SELECT cp_fleet_maintain(1,NULL::INTEGER,600,1)::text",
@@ -1882,20 +1883,33 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
         "SELECT cp_fleet_maintain(1,1,31536001,1)::text",
         "SELECT cp_fleet_maintain(1,1,9223372036854775807,1)::text",
     ] {
-        raw(
-            &pool,
-            format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-        )
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+        )))
+        .execute(&mut *conn)
         .await
         .unwrap();
         let result: String = sqlx::query_scalar(sqlx::AssertSqlSafe(call.to_owned()))
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
             .await
             .unwrap();
-        raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+        sqlx::raw_sql("RESET ROLE")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         assert!(result.contains("invalid_input"), "{call}: {result}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner"
+        )))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
         let receipts: i64 = sqlx::query_scalar("SELECT count(*)::BIGINT FROM runner_poll_receipts")
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql("RESET ROLE")
+            .execute(&mut *conn)
             .await
             .unwrap();
         assert_eq!(
@@ -1904,18 +1918,22 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
         );
     }
 
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut *conn)
     .await
     .unwrap();
     let maximum_maintenance: String =
         sqlx::query_scalar("SELECT cp_fleet_maintain(10000,10000,31536000,31536000)::text")
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
             .await
             .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
     assert!(!maximum_maintenance.contains("invalid_input"));
 
     for settings in [
