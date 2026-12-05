@@ -125,6 +125,8 @@ pub fn leaf_certificate_fingerprint(certificate_file: &Path) -> Result<Certifica
 pub fn install_ring_provider() -> Result<()> {
     RING_PROVIDER_INSTALLED
         .get_or_init(|| {
+            // ring is intentionally selected for Apache-2.0 supply-chain parity.
+            #[allow(deprecated)]
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .map_err(|_| ())

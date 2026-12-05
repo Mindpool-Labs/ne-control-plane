@@ -1,10 +1,7 @@
 # cargo-deny configuration (schema v2).
 #
-# Enforces the runtime-to-control-plane license boundary. Note the
-# asymmetry: this tree is BSL-1.1, but its *dependencies* must still be
-# permissive. Copyleft in a dependency would propagate obligations that
-# conflict with both the BSL terms and the eventual Apache-2.0 conversion at
-# the Change Date.
+# Enforces an Apache-2.0 compatible dependency graph: copyleft licenses
+# (GPL, AGPL, LGPL, EUPL, SSPL) are rejected by omission.
 
 [graph]
 all-features = true
@@ -29,23 +26,18 @@ ignore = [
     # crate's `getrandom` feature off and no private RSA key anywhere in the
     # control plane. The affected decrypt/sign path is not compiled into a
     # reachable call.
-    { id = "RUSTSEC-2023-0071", reason = "owner=security@neuronedge.ai; expires=first-tagged-release; rationale=inherited via ne-attestation, which performs RSA verification only and holds no private RSA key; resolved by bumping the pinned ne-enclave rev once the runtime replaces or upgrades rsa" },
+    { id = "RUSTSEC-2023-0071", reason = "owner=security@neuronedge.ai; expires=v0.2.0; rationale=inherited via ne-attestation, which performs RSA verification only and holds no private RSA key; resolved by bumping the pinned ne-enclave rev once the runtime replaces or upgrades rsa" },
+    { id = "RUSTSEC-2026-0387", reason = "owner=security@neuronedge.ai; expires=v0.2.0; rationale=inherited via ne-attestation/ecdsa/elliptic-curve/crypto-bigint 0.5.5 for public-key signature verification only; no private-key operations use crypto-bigint" },
+    { id = "RUSTSEC-2026-0620", reason = "owner=security@neuronedge.ai; expires=v0.2.0; rationale=curve25519-dalek 4.1.3 AVX-512 backend arithmetic bug inherited via ne-attestation/ed25519-dalek 2; this crate is never compiled with unstable_avx512 backend flags" },
+    { id = "RUSTSEC-2026-0543", reason = "owner=security@neuronedge.ai; expires=v0.2.0; rationale=chrono 0.4.42 unmaintained advisory (no security vulnerability); used only for RFC 3339 timestamp formatting/parsing in CLI and job metadata; tracked for migration to time" },
 ]
 
 [licenses]
 version = 2
 confidence-threshold = 0.8
-# Skip first-party crates. Every crate in this workspace is BUSL-1.1 and
-# `publish = false`, and the allow-list below governs *dependencies*, not us.
-#
-# Deliberately not solved by adding "BUSL-1.1" to `allow`: that would also
-# permit a third-party BSL dependency, which we never want. A BSL dep would
-# carry its own Change Date and its own use grant, and would not convert to
-# Apache-2.0 when ours does.
 private = { ignore = true }
 # Allow-list based: copyleft licenses (GPL, AGPL, LGPL, EUPL, SSPL) are
-# rejected by omission. This is the CI half of the "no AGPL code may be
-# imported into any NeuronEdge Enclave codebase" rule.
+# rejected by omission.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -53,11 +45,8 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
-    "Unicode-DFS-2016",
     "Unicode-3.0",
     "Zlib",
-    "CC0-1.0",
-    "0BSD",
     "Unlicense",
     "CDLA-Permissive-2.0",
 ]
@@ -69,9 +58,7 @@ wildcards = "allow"
 [sources]
 unknown-registry = "warn"
 unknown-git = "warn"
-# The Apache-2.0 runtime, consumed by rev. This is the only permitted git
-# source, and the dependency direction it represents (Apache → BSL) is the
-# only one allowed. The reverse would be a license violation.
+# The Apache-2.0 runtime, consumed by rev.
 allow-git = [
     "https://github.com/Mindpool-Labs/ne-enclave.git",
 ]

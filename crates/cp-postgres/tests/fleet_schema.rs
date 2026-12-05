@@ -72,6 +72,7 @@ async fn migrated_pool() -> (PgPool, String) {
     let schema = unique_schema();
     let connection_schema = schema.clone();
     let pool = PgPoolOptions::new()
+        .max_connections(1)
         .after_connect(move |connection, _| {
             let connection_schema = connection_schema.clone();
             Box::pin(async move {
@@ -283,15 +284,14 @@ async fn create_report_failure_fixture(pool: &PgPool, schema: &str) {
     .expect("create owner-only terminal-report failure fixture");
 }
 
-async fn durable_poll_state(pool: &PgPool, schema: &str) -> String {
-    let mut connection = pool
-        .acquire()
+async fn durable_poll_state(_pool: &PgPool, schema: &str) -> String {
+    let mut connection = PgConnection::connect(&test_database_url())
         .await
         .expect("acquire durable-state connection");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "RESET ROLE; SET search_path TO \"{schema}\""
     )))
-    .execute(&mut *connection)
+    .execute(&mut connection)
     .await
     .expect("set isolated durable-state connection context");
     let state = sqlx::query_scalar(
@@ -304,13 +304,13 @@ async fn durable_poll_state(pool: &PgPool, schema: &str) -> String {
              'capacity', COALESCE((SELECT jsonb_agg(jsonb_build_object('runner_id', runner_id, 'session_id', session_id, 'revision', revision, 'accepted_at', accepted_at, 'profiles', profiles, 'operations', operations) ORDER BY runner_id) FROM runner_capacity_current), '[]'::jsonb) \
          )::TEXT",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(&mut connection)
     .await
     .expect("snapshot durable poll state");
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "RESET ROLE; SET search_path TO \"{schema}\""
     )))
-    .execute(&mut *connection)
+    .execute(&mut connection)
     .await
     .expect("reset durable-state connection context");
     state
@@ -969,6 +969,30 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         .fetch_one(&mut first_connection)
         .await
         .expect("read first poll backend id");
+    let mut second_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect second production poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut second_connection)
+    .await
+    .expect("set second production runtime role");
+    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut second_connection)
+        .await
+        .expect("read second poll backend id");
+
+    let mut cancellation = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect management cancellation caller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
+    )))
+    .execute(&mut cancellation)
+    .await
+    .expect("set management role for future-job cancellation");
+
     let first_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
             .fetch_one(&mut first_connection)
@@ -976,7 +1000,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut first_waiting = false;
-    for _ in 0..20 {
+    for _ in 0..100 {
         first_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -987,7 +1011,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if first_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(
         first_waiting,
@@ -1009,19 +1033,6 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         r#"[{"id":"agent-run","version":"1"}]"#,
     )
     .replace("repeat('11',32)", "repeat('22',32)");
-    let mut second_connection = PgConnection::connect(&test_database_url())
-        .await
-        .expect("connect second production poller");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
-    )))
-    .execute(&mut second_connection)
-    .await
-    .expect("set second production runtime role");
-    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut second_connection)
-        .await
-        .expect("read second poll backend id");
     let second_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(second_sql))
             .fetch_one(&mut second_connection)
@@ -1029,7 +1040,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut second_waiting = false;
-    for _ in 0..20 {
+    for _ in 0..100 {
         second_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -1040,22 +1051,13 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if second_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(
         second_waiting,
         "second poll must lock the next ready prefix before assignment blocks"
     );
 
-    let mut cancellation = PgConnection::connect(&test_database_url())
-        .await
-        .expect("connect management cancellation caller");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
-    )))
-    .execute(&mut cancellation)
-    .await
-    .expect("set management role for future-job cancellation");
     let cancellation_result = tokio::time::timeout(
         Duration::from_millis(100),
         sqlx::query_scalar::<_, String>(
@@ -1872,6 +1874,7 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
     .await
     .unwrap();
 
+    let mut conn = pool.acquire().await.unwrap();
     for call in [
         "SELECT cp_fleet_maintain(NULL::INTEGER,1,600,1)::text",
         "SELECT cp_fleet_maintain(1,NULL::INTEGER,600,1)::text",
@@ -1882,20 +1885,33 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
         "SELECT cp_fleet_maintain(1,1,31536001,1)::text",
         "SELECT cp_fleet_maintain(1,1,9223372036854775807,1)::text",
     ] {
-        raw(
-            &pool,
-            format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-        )
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+        )))
+        .execute(&mut *conn)
         .await
         .unwrap();
         let result: String = sqlx::query_scalar(sqlx::AssertSqlSafe(call.to_owned()))
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
             .await
             .unwrap();
-        raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+        sqlx::raw_sql("RESET ROLE")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         assert!(result.contains("invalid_input"), "{call}: {result}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET search_path TO \"{schema}\"; SET ROLE cp_control_plane_owner"
+        )))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
         let receipts: i64 = sqlx::query_scalar("SELECT count(*)::BIGINT FROM runner_poll_receipts")
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::raw_sql("RESET ROLE")
+            .execute(&mut *conn)
             .await
             .unwrap();
         assert_eq!(
@@ -1904,18 +1920,22 @@ async fn runtime_settings_reject_null_zero_overflow_and_preserve_exact_milliseco
         );
     }
 
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut *conn)
     .await
     .unwrap();
     let maximum_maintenance: String =
         sqlx::query_scalar("SELECT cp_fleet_maintain(10000,10000,31536000,31536000)::text")
-            .fetch_one(&pool)
+            .fetch_one(&mut *conn)
             .await
             .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
     assert!(!maximum_maintenance.contains("invalid_input"));
 
     for settings in [
@@ -3032,6 +3052,7 @@ async fn takeover_eligibility_helper_proves_exact_server_side_boundaries() {
         .expect("reset owner role after internal boundary helper");
     assert!(!before_boundary, "4.999 seconds must remain rate limited");
     assert!(at_boundary, "exactly 5.000 seconds must permit takeover");
+    drop(connection);
     drop_schema(&pool, &schema).await;
 }
 
@@ -3157,6 +3178,7 @@ async fn poll_takeover_obeys_boundary_fences_old_process_and_keeps_tombstone_aft
             ),
         ]
     );
+    drop(connection);
     let old_closed: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT closed_at IS NOT NULL FROM \"{schema}\".runner_sessions WHERE session_id = $1::uuid"
     )))
@@ -3982,17 +4004,22 @@ async fn exact_retry_is_obsolete_if_any_stored_lease_is_stale() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    raw(
-        &pool,
-        format!("SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"),
-    )
+    let mut replay_conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut *replay_conn)
     .await
     .unwrap();
     let missing: String = sqlx::query_scalar(sqlx::AssertSqlSafe(replay_poll_sql))
-        .fetch_one(&pool)
+        .fetch_one(&mut *replay_conn)
         .await
         .unwrap();
-    raw(&pool, "RESET ROLE".to_owned()).await.unwrap();
+    sqlx::raw_sql("RESET ROLE")
+        .execute(&mut *replay_conn)
+        .await
+        .unwrap();
+    drop(replay_conn);
     assert!(missing.contains("receipt_obsolete"));
     let missing_after: String =
         sqlx::query_scalar("SELECT result_core::TEXT FROM runner_poll_receipts")

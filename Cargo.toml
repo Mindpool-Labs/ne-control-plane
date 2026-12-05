@@ -1,8 +1,8 @@
-# NeuronEdge Enclave control plane — Cargo workspace.
+# NeuronEdge Enclave Key-Release & Fleet Dispatch Server — Cargo workspace.
 #
-# Business Source License 1.1 with an Apache-2.0 change license. The Apache-2.0
-# runtime lives in a separate repository. Dependencies flow
-# Apache → BSL only; nothing here may be imported by the runtime.
+# Licensed under the Apache License, Version 2.0. Consumes pinned Apache-2.0
+# crates from `Mindpool-Labs/ne-enclave` (`ne-attestation`, `ne-seal`,
+# `ne-protocol`).
 #
 # Crates are added to `members` only when implementation starts; the workspace
 # does not pre-create empty service crates.
@@ -19,12 +19,12 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
-license = "BUSL-1.1"
+rust-version = "1.94"
+license = "Apache-2.0"
 authors = ["Mindpool, Inc. <dev@mindpool.io>"]
-homepage = "https://neuronedge.ai"
+homepage = "https://github.com/Mindpool-Labs/ne-control-plane"
 publish = false
 
 [workspace.dependencies]
@@ -41,8 +41,7 @@ ne-attestation = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev 
 # only the ungated `kek` and `types` modules are consumed here.
 ne-seal = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "d07f85c6b601b6ff1ced31ca43509753f30a65df", default-features = false }
 
-# Fleet wire protocol shared with the Apache-2.0 runtime. This is a one-way
-# Apache -> BSL dependency; no control-plane crate is used by the runtime.
+# Fleet wire protocol shared with the Apache-2.0 runtime.
 ne-protocol = { git = "https://github.com/Mindpool-Labs/ne-enclave.git", rev = "d07f85c6b601b6ff1ced31ca43509753f30a65df" }
 
 # Async runtime.
@@ -139,6 +138,7 @@ ref_option = "allow"
 missing_fields_in_debug = "allow"
 too_long_first_doc_paragraph = "allow"
 bind_instead_of_map = "allow"
+duration_suboptimal_units = "allow"
 
 [profile.release]
 strip = true
