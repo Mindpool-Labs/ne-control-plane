@@ -72,6 +72,7 @@ async fn migrated_pool() -> (PgPool, String) {
     let schema = unique_schema();
     let connection_schema = schema.clone();
     let pool = PgPoolOptions::new()
+        .max_connections(1)
         .after_connect(move |connection, _| {
             let connection_schema = connection_schema.clone();
             Box::pin(async move {
@@ -969,6 +970,20 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         .fetch_one(&mut first_connection)
         .await
         .expect("read first poll backend id");
+    let mut second_connection = PgConnection::connect(&test_database_url())
+        .await
+        .expect("connect second production poller");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
+    )))
+    .execute(&mut second_connection)
+    .await
+    .expect("set second production runtime role");
+    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut second_connection)
+        .await
+        .expect("read second poll backend id");
+
     let first_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
             .fetch_one(&mut first_connection)
@@ -976,7 +991,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut first_waiting = false;
-    for _ in 0..200 {
+    for _ in 0..150 {
         first_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -987,7 +1002,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if first_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         first_waiting,
@@ -1009,19 +1024,6 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         r#"[{"id":"agent-run","version":"1"}]"#,
     )
     .replace("repeat('11',32)", "repeat('22',32)");
-    let mut second_connection = PgConnection::connect(&test_database_url())
-        .await
-        .expect("connect second production poller");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO \"{schema}\"; SET ROLE cp_server_runtime"
-    )))
-    .execute(&mut second_connection)
-    .await
-    .expect("set second production runtime role");
-    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut second_connection)
-        .await
-        .expect("read second poll backend id");
     let second_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(second_sql))
             .fetch_one(&mut second_connection)
@@ -1029,7 +1031,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut second_waiting = false;
-    for _ in 0..200 {
+    for _ in 0..150 {
         second_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -1040,7 +1042,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if second_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
         second_waiting,
