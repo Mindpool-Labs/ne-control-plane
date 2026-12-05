@@ -2417,16 +2417,6 @@ async fn same_tenant_runners_skip_locked_candidates_without_duplicate_leases() {
             "'configured_workspace_ceiling',1",
             "'configured_workspace_ceiling',16",
         );
-    let mut cancellation = PgConnection::connect(&test_database_url())
-        .await
-        .expect("connect management cancellation caller");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SET search_path TO \"{schema}\"; SET ROLE cp_job_management"
-    )))
-    .execute(&mut cancellation)
-    .await
-    .expect("set management role for future-job cancellation");
-
     let first_poll = tokio::spawn(async move {
         sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(first_sql))
             .fetch_one(&mut first_connection)
