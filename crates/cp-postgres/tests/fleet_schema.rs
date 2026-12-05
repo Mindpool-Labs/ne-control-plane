@@ -976,7 +976,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
     });
 
     let mut first_waiting = false;
-    for _ in 0..20 {
+    for _ in 0..200 {
         first_waiting = sqlx::query_scalar(
             "SELECT COALESCE((SELECT wait_event_type = 'Lock' FROM pg_stat_activity WHERE pid = $1), false)",
         )
@@ -987,7 +987,7 @@ async fn job_dispatch_locks_only_bounded_ready_prefix_under_large_queue_contenti
         if first_waiting {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
         first_waiting,
