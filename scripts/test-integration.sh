@@ -143,6 +143,7 @@ verify_exact_file_byte_scanner
 POSTGRES_TEST_PASSWORD=$(random_secret)
 mask_secret "$POSTGRES_TEST_PASSWORD"
 mkdir "$openbao_tls_dir" "$openbao_signing_dir" "$openbao_audit_dir"
+chmod 0755 "$test_dir" "$openbao_tls_dir"
 chmod 0777 "$openbao_audit_dir"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
   -subj /CN=ne-control-plane-integration-ca \
@@ -178,6 +179,7 @@ printf '%s\n' \
   '}' \
   'api_addr = "https://openbao:8200"' \
   > "$openbao_config_file"
+chmod 0644 "$openbao_tls_dir/ca.pem" "$openbao_tls_dir/openbao.pem" "$openbao_tls_dir/openbao-key.pem" "$openbao_config_file"
 printf 'POSTGRES_TEST_PASSWORD=%s\nOPENBAO_TLS_DIR=%s\nOPENBAO_CONFIG_FILE=%s\nOPENBAO_AUDIT_DIR=%s\n' "$POSTGRES_TEST_PASSWORD" "$openbao_tls_dir" "$openbao_config_file" "$openbao_audit_dir" > "$compose_env_file"
 
 phase 'start PostgreSQL and OpenBao'
@@ -205,7 +207,10 @@ fi
 
 phase 'resolve integration service addresses'
 postgres_address=$(compose port postgres 5432)
-openbao_address=$(compose port openbao 8200)
+if ! openbao_address=$(compose port openbao 8200); then
+  compose logs --no-log-prefix openbao >&2 || true
+  exit 1
+fi
 case "$postgres_address" in
   127.0.0.1:*) ;;
   *) exit 1 ;;

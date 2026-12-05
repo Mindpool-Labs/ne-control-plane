@@ -29,6 +29,18 @@ jobs:
         run: sh scripts/check-public-boundary.sh
       - name: Test public boundary guard
         run: sh scripts/test-public-boundary.sh
+      - name: Enforce DCO sign-off on pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=0 origin "${{ github.base_ref }}"
+          missing=0
+          for sha in $(git rev-list "origin/${{ github.base_ref }}..HEAD"); do
+            if ! git log -1 --format=%B "$sha" | grep -qE '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "Commit $sha is missing a Signed-off-by DCO trailer." >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
 
   license-check:
     name: license check (cargo-deny)

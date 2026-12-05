@@ -1,14 +1,10 @@
-NeuronEdge Enclave Control Plane
+NeuronEdge Enclave Key-Release & Fleet Dispatch Server (`ne-control-plane`)
 Copyright 2026 Mindpool, Inc.
-Copyright 2026 Infrastacks LLC
+Historical contributions: Copyright 2026 Infrastacks, LLC.
 
-Licensed under the Business Source License 1.1 (the "License"); you may not
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
 use this file except in compliance with the License. A copy of the License is
 distributed with this work in the file LICENSE.
-
-The Change License is the Apache License, Version 2.0. Each released version
-of the Licensed Work converts to the Change License on that version's Change
-Date. See LICENSE for the governing parameters.
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
@@ -16,29 +12,11 @@ WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 ================================================================================
 
-License boundary
-
-This work uses the Business Source License 1.1. Cargo manifests identify that
-license with the SPDX identifier `BUSL-1.1`. The NeuronEdge Enclave runtime is a
-separate work, licensed Apache-2.0, and lives at:
-
-    https://github.com/Mindpool-Labs/ne-enclave
-
-Dependencies flow in one direction only:
-
-    ne-enclave (Apache-2.0)  ──►  this work (BSL-1.1)        permitted
-    this work (BSL-1.1)      ──►  ne-enclave (Apache-2.0)    PROHIBITED
-
-No BSL-licensed code may be contributed to, vendored into, or otherwise
-imported by the Apache-2.0 runtime. No AGPL, SSPL, or other copyleft code may
-be imported into either work.
-
-================================================================================
-
 Third-party software
 
-This work consumes third-party Rust crates and pinned Apache-2.0 runtime crates.
-`Cargo.lock` is the resolved dependency inventory. CI uses `cargo-deny` to
-enforce the allowed license and source policy. Upstream copyright notices and
-license texts remain authoritative for each dependency and its source
-distribution; this file does not replace them.
+This work consumes third-party Rust crates and pinned Apache-2.0 runtime crates
+from `https://github.com/Mindpool-Labs/ne-enclave`. `Cargo.lock` is the resolved
+dependency inventory. CI uses `cargo-deny` to enforce the allowed license and
+advisory policy. Upstream copyright notices and license texts remain
+authoritative for each dependency and its source distribution; this file does
+not replace them.

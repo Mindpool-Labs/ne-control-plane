@@ -1,9 +1,20 @@
-# NeuronEdge Enclave Control Plane
+# NeuronEdge Enclave Key-Release & Fleet Dispatch Server (`ne-control-plane`)
 
-This control plane implements runner enrollment, key release, fleet dispatch,
-and tenant-scoped local job lifecycle management. It exposes no management HTTP
-API. Local administrative commands use a separate administrative database URL;
-the serving process does not run migrations.
+**Status: `v0.1.0` (Apache-2.0 Open Source)**
+
+`ne-control-plane` is a self-hosted, open-source Rust/Axum + PostgreSQL
+infrastructure companion for [Mindpool-Labs/ne-enclave](https://github.com/Mindpool-Labs/ne-enclave).
+It implements mTLS runner enrollment, attested DEK key release (`ne-seal`),
+pull-based fleet dispatch, and tenant-scoped durable job intake.
+
+> **Architectural role:** `ne-control-plane` is **low-level enclave
+> infrastructure plumbing** for operators self-hosting a fleet of `ne-enclave`
+> hosts. It is **not** a governance console, operator UI, or task-authority
+> runtime. For local governed agent task execution and verifiable evidence
+> bundles, see [Mindpool-Labs/task-runtime](https://github.com/Mindpool-Labs/task-runtime).
+
+It exposes no management HTTP API. Local administrative commands use a separate
+administrative database URL; the serving process does not run migrations.
 
 ## Scope and boundaries
 
@@ -22,22 +33,21 @@ The API exposes `POST /v1/fleet/poll`, `POST /v2/seal/wrap-dek`, and
 `POST /v2/seal/release-dek`. It does not expose `/v1/fleet/jobs`, a management
 job route, or a v1 key-release route.
 
-## Maturity and security scope
+## Security scope
 
-This source is pre-release and has no released version. Controls not present in
-this source include operator identity and RBAC, a management API or UI, signed
-audit ingestion and signature validation, Merkle-chain continuity, policy
-authoring and lifecycle, evidence or WORM export, and high availability,
-backup, restore, and production-deployment artifacts. See
+Controls intentionally outside this server's scope include operator identity
+and RBAC, a management API or UI, signed audit ingestion, policy authoring,
+governance approvals, and compliance evidence exports. See
 [SECURITY.md](SECURITY.md) for the security policy and reporting guidance.
 
-## Licensing
+## Licensing & Contributing
 
-The control plane is licensed under BSL-1.1. The companion runtime source is
-Apache-2.0 at [Mindpool-Labs/ne-enclave](https://github.com/Mindpool-Labs/ne-enclave).
-The control plane consumes runtime protocol and attestation dependencies; the
-runtime implementation is maintained in that source. See [LICENSE](LICENSE)
-and [NOTICE](NOTICE) for license terms and notices.
+Licensed under the **Apache License, Version 2.0**. The companion enclave
+runtime is also Apache-2.0 at
+[Mindpool-Labs/ne-enclave](https://github.com/Mindpool-Labs/ne-enclave). See
+[LICENSE](LICENSE), [NOTICE](NOTICE), [CONTRIBUTING.md](CONTRIBUTING.md), and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). All commits require a DCO
+`Signed-off-by` trailer (`git commit -s`).
 
 ## Build
 
