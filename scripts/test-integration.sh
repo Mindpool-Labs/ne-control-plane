@@ -175,6 +175,7 @@ printf '%s\n' \
   '  options {' \
   '    file_path = "/openbao/audit/transit-audit.log"' \
   '    log_raw = "false"' \
+  '    mode = "0644"' \
   '  }' \
   '}' \
   'api_addr = "https://openbao:8200"' \
