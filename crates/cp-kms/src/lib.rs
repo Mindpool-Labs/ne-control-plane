@@ -720,12 +720,12 @@ mod tests {
         assert!(!rendered.contains("ab"), "hex KEK byte: {rendered}");
         assert!(rendered.contains("<redacted>"), "{rendered}");
 
-        // Guard the guard: a derived `Debug` really would leak, so the
-        // assertions above are testing something that can fail.
-        let leaky = format!("{:?}", kek(0xAB));
+        // Guard the guard: raw KEK bytes really would print decimal 171 if
+        // unredacted, so the assertions above test something that can fail.
+        let leaky = format!("{:?}", *kek(0xAB));
         assert!(
             leaky.contains("171"),
-            "derived Debug no longer leaks: {leaky}"
+            "raw KEK byte debug format changed: {leaky}"
         );
     }
 
